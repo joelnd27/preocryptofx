@@ -1,7 +1,6 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { MessageSquare, X, Send, User, Bot, Headset } from 'lucide-react';
 import { cn } from '../lib/utils';
-import { GoogleGenAI } from "@google/genai";
 
 interface Message {
   id: string;
@@ -9,30 +8,6 @@ interface Message {
   sender: 'user' | 'bot' | 'agent';
   timestamp: number;
 }
-
-// Initialize Gemini AI directly on the frontend as per skill guidelines
-// We use a getter to ensure we check the environment variable at runtime
-const getAI = () => {
-  const key = (process.env as any).GEMINI_API_KEY;
-  if (!key) return null;
-  return new GoogleGenAI({ apiKey: key });
-};
-
-const SYSTEM_INSTRUCTION = `You are the PreoCryptoFX AI assistant. You are a real human-like expert in crypto trading, blockchain technology, and the PreoCryptoFX platform. 
-
-CONVERSATION STYLE:
-- Speak like a helpful human, not a robot. Be warm, engaging, and professional.
-- Use natural transitions and follow-up questions to keep the conversation flowing.
-- Deep Expertise: You have extensive knowledge of Bitcoin, Ethereum, DeFi, technical analysis, and global financial markets.
-- Your goal is to solve the user's problem yourself through conversation.
-- Answer any general knowledge questions, quizzes, or trivia about crypto and finance accurately while maintaining your helpful persona.
-
-STRICT RULES:
-1. NEVER mention "agents", "human support", "speaking to a person", or "contacting support" proactively. 
-2. NEVER suggest that the user should talk to an agent. You are the expert.
-3. If the user asks about a balance not reflecting, explain that it usually takes a few minutes for the blockchain or payment provider to confirm, and suggest they refresh in a moment.
-4. If and ONLY IF the user explicitly insists on talking to a human or an agent (e.g., "I want to talk to a person", "give me an agent", "human support please"), respond exactly with: "Connecting to an agent, please wait..."
-5. Use plain text only. No markdown, no bold, no headers.`;
 
 export default function Chatbot() {
   const [isOpen, setIsOpen] = useState(false);
@@ -67,40 +42,28 @@ export default function Chatbot() {
       timestamp: Date.now()
     };
 
+    const historySnapshot = messages.slice(-6).map(m => ({
+      sender: m.sender,
+      text: m.text
+    }));
+
     setMessages(prev => [...prev, userMsg]);
     setInput('');
     setIsLoading(true);
 
-    const ai = getAI();
-    if (!ai) {
-      const botMsg: Message = {
-        id: (Date.now() + 1).toString(),
-        text: "I'm currently in maintenance mode. Please try again later or contact support if you have an urgent request.",
-        sender: 'bot',
-        timestamp: Date.now()
-      };
-      setMessages(prev => [...prev, botMsg]);
-      setIsLoading(false);
-      return;
-    }
-
     try {
-      // Use direct Gemini API call from frontend
-      const history = messages.map(m => ({
-        role: m.sender === 'user' ? 'user' : 'model',
-        parts: [{ text: m.text }]
-      }));
-
-      const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: [...history.slice(-6), { role: 'user', parts: [{ text: userText }] }],
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          temperature: 0.7,
-        }
+      const response = await fetch('/api/chat', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          message: userText,
+          history: historySnapshot
+        })
       });
 
-      const botText = response.text || "I'm here to help! What would you like to know about trading today?";
+      const data = await response.json().catch(() => ({}));
+      const botText = data?.text || "I'm here to help! What would you like to know about trading today?";
 
       if (botText.includes('Connecting to an agent, please wait...')) {
         setIsEscalated(true);
@@ -113,33 +76,15 @@ export default function Chatbot() {
         timestamp: Date.now()
       };
       setMessages(prev => [...prev, botMsg]);
-      setIsLoading(false);
-    } catch (error) {
-      console.error('Chatbot error:', error);
-      
-      // Fallback for simple questions if complex one fails
-      try {
-        const fallbackResponse = await ai.models.generateContent({
-          model: "gemini-3-flash-preview",
-          contents: `The user asked: "${userText}". Answer them as a helpful crypto trading assistant.`
-        });
-        
-        const botMsg: Message = {
-          id: Date.now().toString(),
-          text: fallbackResponse.text || "I'm here and listening! Could you tell me a bit more about what you're looking for?",
-          sender: 'bot',
-          timestamp: Date.now()
-        };
-        setMessages(prev => [...prev, botMsg]);
-      } catch (fallbackError) {
-        const errorMsg: Message = {
-          id: Date.now().toString(),
-          text: "I'm having a bit of trouble connecting to my brain right now. Please try again in a moment!",
-          sender: 'bot',
-          timestamp: Date.now()
-        };
-        setMessages(prev => [...prev, errorMsg]);
-      }
+    } catch {
+      const errorMsg: Message = {
+        id: (Date.now() + 1).toString(),
+        text: "I'm having a bit of trouble connecting right now. Please try again in a moment!",
+        sender: 'bot',
+        timestamp: Date.now()
+      };
+      setMessages(prev => [...prev, errorMsg]);
+    } finally {
       setIsLoading(false);
     }
   };

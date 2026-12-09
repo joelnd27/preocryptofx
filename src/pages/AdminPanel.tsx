@@ -20,10 +20,6 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { formatCurrency, cn } from '../lib/utils';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
-
-const ADMIN_EMAILS = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com', 'josphatndungu122@gmail.com'];
-const ADMIN_IDS = ['304020c9-3695-4f8f-85fe-9ee12eda8152'];
 
 type AdminTab = 'users' | 'deposits' | 'copy-traders';
 
@@ -42,7 +38,7 @@ export default function AdminPanel() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const isAdmin = ADMIN_EMAILS.includes((user?.email || '').toLowerCase());
+    const isAdmin = user?.role === 'admin';
     if (!isAdmin) return;
 
     // Initial load or search clear
@@ -60,7 +56,6 @@ export default function AdminPanel() {
     // Auto-refresh every 60 seconds if no active search
     const refreshInterval = setInterval(() => {
       if (search.trim() === '' && !loading) {
-        console.log('[Admin] Auto-refreshing data...');
         loadData();
       }
     }, 60000);
@@ -69,54 +64,28 @@ export default function AdminPanel() {
       clearTimeout(timer);
       clearInterval(refreshInterval);
     };
-  }, [user?.id, search]);
+  }, [user?.id, user?.role, search]);
 
   const loadData = async (searchQuery?: string) => {
     setLoading(true);
     try {
-      console.log(`[Admin] Fetching platform data (search: ${searchQuery || 'none'})...`);
-      const [allUsers, globalStats, allTrans, allReferralMappings] = await Promise.all([
+      const [allUsers, globalStats, allTrans] = await Promise.all([
         getAllUsers(searchQuery),
         getGlobalStats(),
-        getAllTransactions(searchQuery),
-        isSupabaseConfigured() 
-          ? supabase.from('users').select('id, referral_code, referred_by')
-          : Promise.resolve({ data: [] })
+        getAllTransactions(searchQuery)
       ]);
 
-      // Calculate true referral counts across the entire database
       const counts: Record<string, number> = {};
-      if (allReferralMappings.data) {
-        // Build maps for code, ID, and email to ID resolution
-        const codeToId: Record<string, string> = {};
-        const emailToId: Record<string, string> = {};
-        
-        allReferralMappings.data.forEach((u: any) => {
-          if (u.referral_code) codeToId[u.referral_code.toUpperCase()] = u.id;
-          if (u.email) emailToId[u.email.toLowerCase()] = u.id;
-          codeToId[u.id] = u.id; // Map ID to itself for easy resolution
-        });
-
-        allReferralMappings.data.forEach((u: any) => {
-          if (u.referred_by) {
-            const ref = u.referred_by.trim();
-            // Try to resolve referred_by to a user ID
-            const referrerId = codeToId[ref.toUpperCase()] || 
-                             emailToId[ref.toLowerCase()] || 
-                             codeToId[ref] || 
-                             ref;
-            
-            counts[referrerId] = (counts[referrerId] || 0) + 1;
-          }
-        });
-      }
+      (allUsers || []).forEach((u: any) => {
+        counts[u.id] = Number(u.referral_count || 0);
+      });
       setReferralCounts(counts);
 
-      // Optimize: Map transactions to users for faster lookup
+      // Map transactions to users for faster lookup
       const userTotals: Record<string, { deposits: number, withdrawals: number }> = {};
       (allTrans || []).forEach((t: any) => {
         if (!userTotals[t.user_id]) userTotals[t.user_id] = { deposits: 0, withdrawals: 0 };
-        if (t.status === 'completed') {
+        if (t.status === 'completed' || t.status === 'success' || t.status === 'successful') {
           if (t.type === 'DEPOSIT') userTotals[t.user_id].deposits += Number(t.amount || 0);
           if (t.type === 'WITHDRAW') userTotals[t.user_id].withdrawals += Number(t.amount || 0);
         }
@@ -131,9 +100,8 @@ export default function AdminPanel() {
       setUsers(enrichedUsers);
       setStats(globalStats);
       setTransactions(allTrans || []);
-      console.log(`[Admin] Loaded ${enrichedUsers.length} users and ${allTrans?.length || 0} transactions`);
-    } catch (error) {
-      console.error('Error loading admin data:', error);
+    } catch {
+      // Errors handled silently to avoid exposing internal details
     } finally {
       setLoading(false);
     }
@@ -193,7 +161,7 @@ export default function AdminPanel() {
     })
     .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
-  if (!ADMIN_EMAILS.includes((user?.email || '').toLowerCase())) {
+  if (user?.role !== 'admin') {
     return (
       <div className="flex items-center justify-center min-h-[60vh]">
         <div className="text-center space-y-4">
@@ -767,8 +735,7 @@ export default function AdminPanel() {
                                 try {
                                   await deleteCopyTrader(t.id);
                                   alert("Trader deleted successfully");
-                                } catch (err) {
-                                  console.error("Delete failed:", err);
+                                } catch {
                                   alert("Failed to delete trader profile.");
                                 }
                               }

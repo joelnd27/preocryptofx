@@ -33,7 +33,6 @@ import { useStore } from '../context/StoreContext';
 import { cn } from '../lib/utils';
 import { CRYPTO_LIST } from '../types';
 import AlertModal from '../components/AlertModal';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
 
 interface BotConfig {
   id: string;
@@ -338,12 +337,10 @@ export default function Bots() {
   };
 
   const handleToggle = async (botId: string) => {
-    console.log(`[Bot-Flow] BOT_START_CLICKED: ${botId}`);
     const bot = BOTS.find(b => b.id === botId) || (user?.customBots || []).find(b => b.id === botId);
       
     if (!bot) return;
     
-    console.log(`[Bot-Flow] BOT_START_REQUEST_STARTED: ${botId}`);
     const balance = user?.activeAccount === 'REAL' ? user?.realBalance : user?.demoBalance;
     const isBotActive = botId in (user?.bots || {}) 
       ? user?.bots[botId as keyof typeof user.bots] 
@@ -910,9 +907,6 @@ export default function Bots() {
               <h3 className="text-sm font-black flex items-center gap-2 uppercase tracking-widest text-slate-900 dark:text-white">
                 <History size={16} className="text-blue-500" /> BOT LOGS
               </h3>
-              {!isSupabaseConfigured() && (
-                <p className="text-[7px] text-red-500 font-black uppercase tracking-tighter">Database Disconnected</p>
-              )}
             </div>
             <div className="flex items-center gap-2">
               <button 

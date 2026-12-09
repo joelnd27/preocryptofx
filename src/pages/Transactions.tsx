@@ -153,16 +153,12 @@ export default function Transactions() {
     let isMounted = true;
 
     if (paymentStatus === 'VERIFYING' && currentTxRef) {
-      console.log(`[Transactions] Starting instant poll for ${currentTxRef}`);
-      
       const poll = async () => {
         try {
           const result = await checkPaymentStatus(currentTxRef);
           if (!isMounted) return;
 
           if (result) {
-            console.log(`[Transactions] Poll result for ${currentTxRef}:`, result.status);
-            
             const statusLower = (result.status || '').toLowerCase();
             const messageLower = (result.message || '').toLowerCase();
             
@@ -182,13 +178,11 @@ export default function Transactions() {
                             messageLower.includes('rejected');
 
             if (isSuccess) {
-              console.log('[Transactions] Payment SUCCESS detected via polling');
               setSuspendedUntil(null);
               setPaymentStatus('SUCCESS');
               setCurrentTxRef(null);
               refreshData();
             } else if (isFailed) {
-              console.log('[Transactions] Payment FAILURE/CANCELLATION detected via polling');
               const isUserCancelled = messageLower.includes('cancel') || statusLower.includes('cancel');
               setPaymentStatus(isUserCancelled ? 'CANCELLED' : 'FAILED');
 
@@ -209,13 +203,10 @@ export default function Transactions() {
               }
               setCurrentTxRef(null);
               refreshData();
-            } else {
-              // Not success and not failed -> still pending/processing
-              console.log('[Transactions] Payment still pending/processing...');
             }
           }
-        } catch (err) {
-          console.error('[Transactions] Polling error:', err);
+        } catch {
+          // Transient polling errors are retried silently
         }
       };
 

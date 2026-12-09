@@ -18,7 +18,6 @@ export default function Register() {
 
   // Detect country on mount
   React.useEffect(() => {
-    console.log('[Register] Component mounted. Ref code from URL:', refCodeFromUrl);
     if (refCodeFromUrl) {
       setReferralCodeInput(refCodeFromUrl.toUpperCase().trim());
     }
@@ -41,8 +40,8 @@ export default function Register() {
             setCountryFlag(String.fromCodePoint(...codePoints));
           }
         }
-      } catch (err) {
-        console.error('Country detection failed:', err);
+      } catch {
+        // Ignore IP country lookup failure
       }
     };
     detectCountry();
@@ -69,11 +68,11 @@ export default function Register() {
       // Wait a bit before navigating to let them see the success message
       setTimeout(() => navigate('/dashboard'), 2000);
     } catch (err: any) {
-      console.error('Registration error:', err);
-      if (err.message.includes('rate limit exceeded')) {
-        setError('Security limit reached. Please wait 15 minutes or disable "Rate Limits" in your Supabase Auth settings.');
+      const msg = String(err?.message || '');
+      if (msg.toLowerCase().includes('rate limit exceeded') || msg.toLowerCase().includes('limit reached')) {
+        setError('Security limit reached. Please wait a few minutes and try again.');
       } else {
-        setError(err.message || 'An error occurred during registration.');
+        setError(msg || 'An error occurred during registration.');
       }
     } finally {
       setLoading(false);

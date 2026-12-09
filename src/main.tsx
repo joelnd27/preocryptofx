@@ -1,4 +1,3 @@
-console.log('[Main] App starting...');
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
@@ -17,7 +16,6 @@ try {
     </StrictMode>,
   );
 } catch (error) {
-  console.error('[Main] Render error:', error);
   const rootElement = document.getElementById('root');
   if (rootElement) {
     rootElement.innerHTML = `

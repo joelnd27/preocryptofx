@@ -118,8 +118,9 @@ export default function CopyTrading() {
   };
 
   const handleVerifyPassword = async () => {
-    if (passwordInput === traderToCopy.password) {
-      await startCopying(traderToCopy.id);
+    if (!traderToCopy) return;
+    try {
+      await startCopying(traderToCopy.id, passwordInput);
       setAlertConfig({
         isOpen: true,
         title: 'Success!',
@@ -129,11 +130,11 @@ export default function CopyTrading() {
       setIsPasswordModalOpen(false);
       setPasswordInput('');
       setTraderToCopy(null);
-    } else {
+    } catch (err: any) {
       setAlertConfig({
         isOpen: true,
-        title: 'Incorrect Password',
-        message: 'The password provided is incorrect. Please contact the trader for access.',
+        title: 'Access Denied',
+        message: err?.message || 'The password provided is incorrect. Please contact the trader for access.',
         type: 'error'
       });
     }

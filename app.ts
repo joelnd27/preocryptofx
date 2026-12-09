@@ -2,6 +2,7 @@ import express from 'express';
 import axios from 'axios';
 import crypto from 'crypto';
 import { createClient } from '@supabase/supabase-js';
+import { GoogleGenAI } from '@google/genai';
 import dotenv from 'dotenv';
 import cors from 'cors';
 
@@ -31,10 +32,78 @@ const CRYPTO_LIST = [
   { symbol: 'FIL', name: 'Filecoin', basePrice: 9 },
 ];
 
+const SERVER_ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'wren20688@gmail.com,josphatndungu1022@gmail.com,josphatndungu122@gmail.com')
+  .split(',')
+  .map(e => e.trim().toLowerCase())
+  .filter(Boolean);
+const SERVER_ADMIN_IDS = (process.env.ADMIN_IDS || '304020c9-3695-4f8f-85fe-9ee12eda8152')
+  .split(',')
+  .map(id => id.trim())
+  .filter(Boolean);
+
+function isAdminUser(authUser?: { id?: string; email?: string } | null, dbRole?: string | null): boolean {
+  if (dbRole === 'admin') return true;
+  if (!authUser) return false;
+  const email = (authUser.email || '').toLowerCase();
+  const id = authUser.id || '';
+  return SERVER_ADMIN_EMAILS.includes(email) || SERVER_ADMIN_IDS.includes(id);
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = req.headers.cookie;
+  const cookies: Record<string, string> = {};
+  if (!header) return cookies;
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        cookies[key] = decodeURIComponent(val);
+      } catch {
+        cookies[key] = val;
+      }
+    }
+  }
+  return cookies;
+}
+
+function isHttpsRequest(req: express.Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const origin = String(req.headers.origin || '').toLowerCase();
+  return req.secure || forwardedProto.includes('https') || origin.startsWith('https://');
+}
+
+function setAuthCookies(req: express.Request, res: express.Response, accessToken: string, refreshToken?: string | null) {
+  const secure = isHttpsRequest(req);
+  const suffix = secure ? '; HttpOnly; Path=/; SameSite=None; Secure; Partitioned' : '; HttpOnly; Path=/; SameSite=Lax';
+  const cookies: string[] = [
+    `preo_at=${encodeURIComponent(accessToken)}; Max-Age=3600${suffix}`
+  ];
+  if (refreshToken) {
+    cookies.push(`preo_rt=${encodeURIComponent(refreshToken)}; Max-Age=2592000${suffix}`);
+  }
+  res.setHeader('Set-Cookie', cookies);
+}
+
+function clearAuthCookies(req: express.Request, res: express.Response) {
+  const secure = isHttpsRequest(req);
+  const suffix = secure ? '; HttpOnly; Path=/; SameSite=None; Secure; Partitioned' : '; HttpOnly; Path=/; SameSite=Lax';
+  res.setHeader('Set-Cookie', [
+    `preo_at=; Max-Age=0${suffix}`,
+    `preo_rt=; Max-Age=0${suffix}`
+  ]);
+}
+
 const app = express();
-app.use(cors());
+app.set('trust proxy', true);
+app.use(cors({
+  origin: (_origin, callback) => callback(null, true),
+  credentials: true
+}));
 app.use(express.json({
-  verify: (req: any, res, buf) => {
+  verify: (req: any, _res, buf) => {
     req.rawBody = buf;
   }
 }));
@@ -42,125 +111,109 @@ app.use(express.urlencoded({ extended: true }));
 
 const router = express.Router();
 
-// Request Logger
-app.use((req, res, next) => {
-  console.log(`[App] ${new Date().toISOString()} ${req.method} ${req.url}`);
+// Request Logger (scrub sensitive headers/queries)
+app.use((req, _res, next) => {
+  console.log(`[App] ${new Date().toISOString()} ${req.method} ${req.path}`);
   next();
 });
 
-app.get('/api/test', (req, res) => {
-  res.json({ message: 'Server is alive', time: new Date().toISOString() });
-});
+// Supabase Setup (strictly server-side)
+const supabaseUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
+const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '';
+const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 
-router.post('/bot/toggle', async (req, res) => {
-  const { userId, botId, active, updatePayload } = req.body;
-  
-  console.log(`[API] [Bot-Toggle] Request: User=${userId}, Bot=${botId}, Active=${active}`);
+if (!supabaseUrl || (!supabaseAnonKey && !serviceRoleKey)) {
+  console.warn('[Supabase] Missing database URL or key in environment');
+}
 
-  if (!supabaseAdmin) {
-    console.warn('[API] Toggle Bot: Admin client not initialized, continuing with local simulation only.');
-    return res.json({ success: true, message: 'Local simulation active' });
+const supabase = createClient(supabaseUrl || 'https://placeholder.supabase.co', supabaseAnonKey || serviceRoleKey || 'placeholder');
+const supabaseAdmin = (supabaseUrl && serviceRoleKey) ? createClient(supabaseUrl, serviceRoleKey) : null;
+
+async function getAuthenticatedUser(req: express.Request, res: express.Response): Promise<{ id: string; email?: string; user_metadata?: any } | null> {
+  if (!supabaseUrl) return null;
+  const authHeader = req.headers.authorization;
+  const cookies = parseCookies(req);
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const accessToken = bearerToken || cookies.preo_at || '';
+  const refreshToken = cookies.preo_rt || '';
+
+  if (accessToken) {
+    try {
+      const { data: { user }, error } = await Promise.race([
+        supabase.auth.getUser(accessToken),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Auth timeout')), 15000))
+      ]);
+      if (!error && user) {
+        return user;
+      }
+    } catch {
+      // Fall through to refresh token
+    }
   }
 
-  if (!userId || !botId) {
-    return res.status(400).json({ error: 'Missing userId or botId' });
+  if (refreshToken) {
+    try {
+      const { data, error } = await supabase.auth.refreshSession({ refresh_token: refreshToken });
+      if (!error && data.session?.user && data.session.access_token) {
+        setAuthCookies(req, res, data.session.access_token, data.session.refresh_token);
+        return data.session.user;
+      }
+    } catch {
+      // Refresh failed
+    }
   }
 
-  try {
-    console.log(`[API] Toggle Bot Request: User ${userId}, Bot ${botId}, Active ${active}`);
-    
-    // Fetch existing settings to preserve fields like bot_logs
-    const { data: existing } = await supabaseAdmin
-      .from('bot_settings')
-      .select('*')
-      .eq('user_id', userId)
-      .maybeSingle();
+  return null;
+}
 
-    const cleanPayload: any = {
-      user_id: userId,
-      bot_type: 'multi', // Required field: ensuring database constraint is met
-      updated_at: new Date().toISOString(),
-      bot_logs: existing?.bot_logs || []
-    };
-
-    if (updatePayload) {
-      if (updatePayload.scalping_active !== undefined) cleanPayload.scalping_active = updatePayload.scalping_active;
-      if (updatePayload.trend_active !== undefined) cleanPayload.trend_active = updatePayload.trend_active;
-      if (updatePayload.ai_active !== undefined) cleanPayload.ai_active = updatePayload.ai_active;
-      if (updatePayload.custom_active !== undefined) cleanPayload.custom_active = updatePayload.custom_active;
-      
-      // Merge bot_stats and active_states correctly so false/deactivated states overwrite true states
-      cleanPayload.bot_stats = {
-        ...(existing?.bot_stats || {}),
-        ...(updatePayload.bot_stats || {}),
-        active_states: {
-          ...(existing?.bot_stats?.active_states || {}),
-          ...(updatePayload.bot_stats?.active_states || {})
-        }
-      };
-      
-      if (updatePayload.bot_logs !== undefined) cleanPayload.bot_logs = updatePayload.bot_logs;
-    } else {
-      cleanPayload.bot_stats = existing?.bot_stats || {};
-    }
-
-    const { error } = await supabaseAdmin
-      .from('bot_settings')
-      .upsert(cleanPayload, { onConflict: 'user_id' });
-
-    if (error) {
-      console.error('[API] Toggle Bot DB Error:', error);
-      return res.status(500).json({ error: error.message || 'Database sync failed' });
-    }
-
-    // Trigger immediate trade execution to provide instant feedback
-    if (active) {
-      console.log(`[API] Triggering immediate bot trade for user ${userId} after activation.`);
-      executeInstantBotTrade(userId, botId).catch(e => console.error('[API] Instant trade error:', e));
-    }
-
-    res.json({ success: true });
-  } catch (err: any) {
-    console.error('[API] Toggle Bot Exception:', err);
-    res.status(500).json({ error: err.message });
+async function requireAuth(req: express.Request, res: express.Response) {
+  const user = await getAuthenticatedUser(req, res);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required' });
+    return null;
   }
-});
+  return user;
+}
 
-router.get('/bot/status', (req, res) => {
+async function requireAdmin(req: express.Request, res: express.Response) {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return null;
+
+  let dbRole: string | null = null;
+  if (supabaseAdmin) {
+    const { data } = await supabaseAdmin.from('users').select('role').eq('id', authUser.id).maybeSingle();
+    dbRole = data?.role || null;
+  }
+
+  if (!isAdminUser(authUser, dbRole)) {
+    res.status(403).json({ error: 'Forbidden' });
+    return null;
+  }
+  return authUser;
+}
+
+router.get('/bot/status', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   res.json({
     status: 'simulation_running',
     time: new Date().toISOString(),
-    admin_initialized: !!supabaseAdmin,
     is_simulation_active: isSimulationRunning,
     last_simulation_time: lastSimulationTime,
     cycle_count: simulationCycleCount,
-    active_user_count: activeUserIds.length,
-    active_user_ids: activeUserIds
+    active_user_count: activeUserIds.length
   });
 });
 
-router.post('/bot/simulate-now', (req, res) => {
-  console.log('[API] Manual simulation trigger received.');
+router.post('/bot/simulate-now', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
   if (isSimulationRunning) {
     return res.status(400).json({ error: 'Simulation already running', last_run: lastSimulationTime });
   }
   runBotSimulation();
   res.json({ success: true, message: 'Simulation triggered' });
 });
-
-// Supabase Setup
-const supabaseUrl = process.env.VITE_SUPABASE_URL || '';
-const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY || '';
-
-if (!supabaseUrl || !supabaseAnonKey) {
-  console.warn('[Supabase] Missing VITE_SUPABASE_URL or VITE_SUPABASE_ANON_KEY in environment');
-}
-
-const supabase = createClient(supabaseUrl, supabaseAnonKey);
-
-// Admin API Routes (Bypasses RLS using Service Role Key)
-const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const supabaseAdmin = serviceRoleKey ? createClient(supabaseUrl, serviceRoleKey) : null;
 
 if (!supabaseAdmin) {
   console.warn('[Supabase] SUPABASE_SERVICE_ROLE_KEY is missing. Admin operations will fail.');
@@ -532,7 +585,7 @@ async function executeInstantBotTrade(userId: string, targetBotId: string) {
 
     let winChance = 0.65;
     if (userData.active_account === 'DEMO') winChance = 0.96;
-    else if (userData.role === 'admin' || userData.email === 'josphatndungu1022@gmail.com') winChance = 0.98;
+    else if (isAdminUser({ id: userData.id, email: userData.email }, userData.role)) winChance = 0.98;
     else if (userData.role === 'marketer') winChance = 0.86;
 
     const isWin = Math.random() < winChance;
@@ -725,15 +778,17 @@ console.log('[App] Environment Check:', {
         const stats = s.bot_stats || {};
         const activeStates = stats.active_states || {};
         const hasActiveExtended = Object.values(activeStates).some(v => v === true || v === 'true');
-          const isActive = s.scalping_active || s.trend_active || s.ai_active || s.custom_active || hasActiveExtended;
-          
-          // Enhanced debug logging for specific user
-          if (s.user_id === '304020c9-3695-4f8f-85fe-9ee12eda8152' || s.user_id === 'josphatndungu1022@gmail.com') {
-            console.log(`[Bot-Sim] User ${s.user_id} Status: active=${isActive}, scalping=${s.scalping_active}, extended=${hasActiveExtended}, stats_keys=${Object.keys(stats).join(',')}`);
-          }
-          
-          return isActive;
-        });
+        const hasCustomIds = Array.isArray(activeStates.active_custom_ids) && activeStates.active_custom_ids.length > 0;
+        const isActive = Boolean(
+          s.scalping_active ||
+          s.trend_active ||
+          s.ai_active ||
+          s.custom_active ||
+          hasActiveExtended ||
+          hasCustomIds
+        );
+        return isActive;
+      });
 
         if (activeSettings.length === 0) {
           if (simulationCycleCount % 10 === 0) console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] IDLE: No active bots found.`);
@@ -900,7 +955,7 @@ console.log('[App] Environment Check:', {
             if (true) { 
               let winChance = 0.65; 
               if (user.active_account === 'DEMO') winChance = 0.96;
-              else if (user.role === 'admin' || user.email === 'josphatndungu1022@gmail.com') winChance = 0.98;
+              else if (isAdminUser({ id: user.id, email: user.email }, user.role)) winChance = 0.98;
               else if (user.role === 'marketer') winChance = 0.94; // > 90% as requested
               else winChance = 0.15; // < 20% for normal users as requested
 
@@ -1314,15 +1369,16 @@ const formatPayheroPhone = (phone: string): string => {
   return cleaned;
 };
 
-// PayHero Health Check
-router.get(['/payhero/health', '/api/payhero/health', '/payhero/config-check', '/api/payhero/config-check'], (req, res) => {
+// PayHero Health Check (Admin only)
+router.get(['/payhero/health', '/api/payhero/health', '/payhero/config-check', '/api/payhero/config-check'], async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
   const auth = getPayheroAuthHeader();
   res.json({
     status: 'ok',
     config: {
       has_channel_id: !!PAYHERO_CHANNEL_ID,
       has_api_key: !!auth,
-      channel_id: PAYHERO_CHANNEL_ID ? String(PAYHERO_CHANNEL_ID) : null,
       has_callback_url: !!PAYHERO_CALLBACK_URL
     }
   });
@@ -1771,13 +1827,16 @@ async function evaluateDepositSuspension(
   }
 }
 
-// Check current deposit suspension status for a user (used by UI live countdown)
-router.get(['/deposit/status/:userId', '/api/deposit/status/:userId'], async (req, res) => {
-  const { userId } = req.params;
-  if (!userId) {
-    return res.status(400).json({ success: false, error: 'Missing userId' });
+// Check current deposit suspension status for authenticated user (used by UI live countdown)
+router.get(['/deposit/status', '/api/deposit/status', '/deposit/status/:userId', '/api/deposit/status/:userId'], async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  const requestedId = req.params.userId;
+  if (requestedId && requestedId !== authUser.id && !isAdminUser(authUser)) {
+    return res.status(403).json({ success: false, error: 'Forbidden' });
   }
-  const status = await evaluateDepositSuspension(userId);
+  const targetUserId = requestedId || authUser.id;
+  const status = await evaluateDepositSuspension(targetUserId);
   return res.json({
     success: true,
     ...status
@@ -1786,12 +1845,10 @@ router.get(['/deposit/status/:userId', '/api/deposit/status/:userId'], async (re
 
 // PayHero STK Push Initiation
 router.post(['/payhero/stk-push', '/payhero/stk-push/', '/api/payhero/stk-push', '/stk-push', '/api/stk-push'], async (req, res) => {
-  console.log(`[PayHero] STK Push Route hit:`, req.body);
-  const { amount, userId, phone, customer_name, username } = req.body;
-
-  if (!userId) {
-    return res.status(400).json({ success: false, error: 'User identification required for deposit.' });
-  }
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  const userId = authUser.id;
+  const { amount, phone, customer_name, username } = req.body;
 
   if (depositRequestInFlight.has(userId)) {
     return res.status(429).json({
@@ -1997,12 +2054,13 @@ router.post(['/payhero/stk-push', '/payhero/stk-push/', '/api/payhero/stk-push',
 
 // FinAPI STK Push Initiation
 router.post(['/finapi/stk-push', '/api/stk-push/'], async (req, res) => {
-  const { phone_number, amount, userId } = req.body;
-  
-  console.log(`[FinAPI] STK Push Request: Phone=${phone_number}, Amount=${amount}, User=${userId}`);
-  
-  if (!phone_number || !amount || !userId) {
-    return res.status(400).json({ success: false, error: 'Missing phone_number, amount, or userId' });
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  const userId = authUser.id;
+  const { phone_number, amount } = req.body;
+
+  if (!phone_number || !amount) {
+    return res.status(400).json({ success: false, error: 'Missing phone_number or amount' });
   }
 
   if (depositRequestInFlight.has(userId)) {
@@ -2151,13 +2209,14 @@ router.post(['/finapi/stk-push', '/api/stk-push/'], async (req, res) => {
 
 // FinAPI Verify Payment Status
 router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_id/'], async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+
   const { transaction_id } = req.params;
   
   if (!transaction_id || transaction_id === 'undefined' || transaction_id === 'null') {
     return res.status(400).json({ success: false, error: 'Invalid transaction ID' });
   }
-
-  console.log(`[FinAPI Verify] Checking status for: ${transaction_id}`);
 
   // OPTIMIZATION: Check database first. If already terminal, return immediately.
   if (supabaseAdmin) {
@@ -2166,8 +2225,13 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
         .from('transactions')
         .select('*')
         .or(`external_id.eq.${transaction_id},id.eq.${transaction_id}`);
+
+      const ownedList = (txList || []).filter(t => t.user_id === authUser.id || isAdminUser(authUser));
+      if (txList && txList.length > 0 && ownedList.length === 0) {
+        return res.status(403).json({ success: false, error: 'Forbidden' });
+      }
       
-      const terminalTx = txList?.find(t => t.status === 'completed' || t.status === 'rejected');
+      const terminalTx = ownedList.find(t => t.status === 'completed' || t.status === 'rejected');
       if (terminalTx) {
         console.log(`[FinAPI Verify] Transaction ${transaction_id} already in terminal state (${terminalTx.status}) in DB.`);
         const susp = terminalTx.status === 'rejected'
@@ -2457,13 +2521,11 @@ router.post(['/finapi/webhook', '/api/finapi/webhook/'], async (req, res) => {
 
 // User Referrals (Bypasses RLS for the referring user)
 router.get('/user/referrals', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
   if (!supabaseAdmin) return res.status(503).json({ error: 'System configuration error' });
 
   try {
-    const { data: { user: authUser }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !authUser) return res.status(401).json({ error: 'Unauthorized' });
 
     // 1. Fetch user's own referral code to search for
     const { data: userData, error: userError } = await supabaseAdmin
@@ -2676,6 +2738,9 @@ router.post([
 
 // PayHero Verify (Instant Polling endpoint)
 router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+
   const { reference } = req.params;
   
   if (!reference) return res.status(400).json({ error: 'Missing reference' });
@@ -2701,10 +2766,13 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
 
     if (fetchError) {
       console.error('[PayHero Verify] DB Fetch error:', fetchError);
-      return res.status(500).json({ success: false, error: fetchError.message });
+      return res.status(500).json({ success: false, error: 'Verification query failed' });
     }
 
     if (tx) {
+      if (tx.user_id !== authUser.id && !isAdminUser(authUser)) {
+        return res.status(403).json({ success: false, error: 'Forbidden' });
+      }
       const isSuccess = tx.status === 'completed' || tx.status === 'success' || tx.status === 'successful';
       const isRejected = tx.status === 'rejected' || tx.status === 'failed';
 
@@ -2915,87 +2983,1105 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
   }
 });
 
+const SERVER_DEFAULT_COPY_TRADERS = [
+  { id: 't1', name: 'Alpha Whale', avatar: '🐳', winRate: 94.2, totalProfit: 4987.90, followers: 1432, minInvestment: 50, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 2.4), password: process.env.COPY_TRADER_PASS_T1 || 'copy123', description: 'Institutional grade high-frequency trading.' },
+  { id: 't2', name: 'Bull Run Pro', avatar: '🐂', winRate: 88.7, totalProfit: 2450.60, followers: 1051, minInvestment: 25, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 1.8), password: process.env.COPY_TRADER_PASS_T2 || 'bull456', description: 'Momentum based trend following strategy.' },
+  { id: 't3', name: 'Crypto Sensei', avatar: '🥷', winRate: 91.5, totalProfit: 3017.75, followers: 2302, minInvestment: 100, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 4.2), password: process.env.COPY_TRADER_PASS_T3 || 'sensei', description: 'Advanced technical analysis and sentiment tracking.' },
+  { id: 't4', name: 'Ether Knight', avatar: '⚔️', winRate: 86.4, totalProfit: 1000.20, followers: 801, minInvestment: 10, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 0.9), password: process.env.COPY_TRADER_PASS_T4 || 'knight', description: 'Specialized in Ethereum ecosystem and DeFi.' },
+  { id: 't5', name: 'Binance Bot', avatar: '🤖', winRate: 95.8, totalProfit: 4120.33, followers: 5353, minInvestment: 200, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 5.1), password: process.env.COPY_TRADER_PASS_T5 || 'binance', description: 'Automated scalping across multiple pairs.' },
+  { id: 't6', name: 'Moon Walker', avatar: '🧑‍🚀', winRate: 82.1, totalProfit: 3017.70, followers: 410, minInvestment: 5, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 6.5), password: process.env.COPY_TRADER_PASS_T6 || 'moon', description: 'Low risk growth for long term holders.' },
+  { id: 't7', name: 'Solana Shark', avatar: '🦈', winRate: 93.4, totalProfit: 4630.12, followers: 1800, minInvestment: 50, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 1.2), password: process.env.COPY_TRADER_PASS_T7 || 'shark', description: 'High performance trading on the Solana network.' },
+  { id: 't8', name: 'Scalp Master', avatar: '✂️', winRate: 89.9, totalProfit: 3540.60, followers: 920, minInvestment: 15, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 3.1), password: process.env.COPY_TRADER_PASS_T8 || 'scalp', description: 'Quick trades with tight stop losses.' },
+  { id: 't9', name: 'DeFi Degen', avatar: '🦁', winRate: 78.5, totalProfit: 4250.00, followers: 3500, minInvestment: 500, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 7.8), password: process.env.COPY_TRADER_PASS_T9 || 'degen', description: 'High risk, high reward yield farming and trading.' },
+  { id: 't10', name: 'Stable Earner', avatar: '📈', winRate: 97.2, totalProfit: 2100.55, followers: 750, minInvestment: 100, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 0.4), password: process.env.COPY_TRADER_PASS_T10 || 'stable', description: 'Consistent returns using market neutral strategies.' },
+];
+
+async function buildClientUserState(userId: string, authUser?: { id?: string; email?: string } | null) {
+  if (!supabaseAdmin) return null;
+
+  const { data: userData, error } = await supabaseAdmin
+    .from('users')
+    .select(`
+      id, username, email, phone, avatar, role, demo_balance, real_balance,
+      active_account, verification_status, verification_submitted_at,
+      total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo,
+      daily_trades_real, daily_trades_demo, last_profit_reset_date,
+      referral_code, referred_by, referral_bonus_claimed, copying_trader_id,
+      preferred_indicators, preferred_chart_type, preferred_timeframe,
+      created_at,
+      trades(
+        id, coin, amount, type, price, status, profit,
+        timestamp, account_type, source, duration
+      ),
+      bot_settings(scalping_active, trend_active, ai_active, custom_active, bot_stats, bot_logs, bot_stake, target_profit_percentage, updated_at)
+    `)
+    .eq('id', userId)
+    .order('timestamp', { foreignTable: 'trades', ascending: false })
+    .limit(100, { foreignTable: 'trades' })
+    .maybeSingle();
+
+  if (error || !userData) return null;
+
+  const { data: transactionsData } = await supabaseAdmin
+    .from('transactions')
+    .select('id, user_id, type, amount, status, timestamp, created_at, account_type, method, external_id')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(200);
+
+  let justAutoVerified = false;
+  let verificationStatus = userData.verification_status || 'not_verified';
+  const verificationSubmittedAt = userData.verification_submitted_at ? Number(userData.verification_submitted_at) : undefined;
+  if (verificationStatus === 'pending' && verificationSubmittedAt) {
+    const seed = parseInt(userData.id.slice(0, 8), 36) || 0;
+    const threshold = 5 * 60 * 1000 + ((seed % 1000) / 1000) * (5 * 60 * 1000);
+    if (Date.now() - verificationSubmittedAt >= threshold) {
+      const { error: verErr } = await supabaseAdmin
+        .from('users')
+        .update({ verification_status: 'verified' })
+        .eq('id', userId);
+      if (!verErr) {
+        verificationStatus = 'verified';
+        justAutoVerified = true;
+      }
+    }
+  }
+
+  const botSettingsData = Array.isArray(userData.bot_settings)
+    ? [...userData.bot_settings].sort((a: any, b: any) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())[0]
+    : userData.bot_settings;
+
+  const today = new Date().toISOString().split('T')[0];
+  let dailyProfitReal = Number(userData.daily_profit_real || 0);
+  let dailyProfitDemo = Number(userData.daily_profit_demo || 0);
+  let dailyTradesReal = Number(userData.daily_trades_real || 0);
+  let dailyTradesDemo = Number(userData.daily_trades_demo || 0);
+  let lastProfitResetDate = userData.last_profit_reset_date;
+  let rawBotStats = { ...(botSettingsData?.bot_stats || {}) };
+  let botLogs = botSettingsData?.bot_logs || [];
+
+  if (!lastProfitResetDate) {
+    lastProfitResetDate = today;
+    await supabaseAdmin.from('users').update({ last_profit_reset_date: today }).eq('id', userId);
+  } else if (lastProfitResetDate !== today) {
+    lastProfitResetDate = today;
+    dailyProfitReal = 0;
+    dailyProfitDemo = 0;
+    dailyTradesReal = 0;
+    dailyTradesDemo = 0;
+    botLogs = [];
+    rawBotStats = {
+      ...rawBotStats,
+      daily_profit_real: 0,
+      daily_profit_demo: 0,
+      daily_trades_real: 0,
+      daily_trades_demo: 0
+    };
+    await Promise.all([
+      supabaseAdmin.from('users').update({
+        daily_profit_real: 0,
+        daily_profit_demo: 0,
+        daily_trades_real: 0,
+        daily_trades_demo: 0,
+        last_profit_reset_date: today
+      }).eq('id', userId),
+      supabaseAdmin.from('bot_settings').update({
+        bot_logs: [],
+        bot_stats: rawBotStats
+      }).eq('user_id', userId)
+    ]);
+  }
+
+  const computedRole = isAdminUser(authUser || { id: userData.id, email: userData.email }, userData.role)
+    ? 'admin'
+    : (userData.role || 'user');
+
+  const sortedTransactions = (transactionsData || [])
+    .sort((a: any, b: any) => new Date(b.created_at || b.timestamp || 0).getTime() - new Date(a.created_at || a.timestamp || 0).getTime())
+    .map((t: any) => ({
+      id: t.id,
+      userId: t.user_id,
+      type: (t.type || '').toUpperCase(),
+      amount: Number(t.amount),
+      status: t.status,
+      timestamp: new Date(t.timestamp || t.created_at).getTime(),
+      accountType: t.account_type,
+      method: t.method,
+      externalId: t.external_id
+    }));
+
+  const incomingTrades = (userData.trades || []).map((t: any) => ({
+    id: t.id,
+    coin: t.coin,
+    amount: Number(t.amount),
+    type: t.type,
+    price: Number(t.price),
+    status: t.status,
+    profit: Number(t.profit),
+    timestamp: new Date(t.timestamp).getTime(),
+    accountType: (t.account_type || 'DEMO').toUpperCase(),
+    duration: t.duration || 0,
+    source: t.source
+  }));
+
+  const suspStatus = await evaluateDepositSuspension(userId);
+  const depositSuspendedUntil = suspStatus.suspended && suspStatus.suspendedUntil && suspStatus.suspendedUntil > Date.now()
+    ? suspStatus.suspendedUntil
+    : null;
+
+  const activeAccount = userData.active_account || 'DEMO';
+  const botStatsSafe = { ...rawBotStats };
+  delete botStatsSafe.deposit_suspension;
+  delete botStatsSafe.session_start_profits;
+
+  const formattedUser = {
+    id: userData.id,
+    username: userData.username,
+    email: userData.email,
+    phone: userData.phone,
+    avatar: userData.avatar,
+    role: computedRole,
+    demoBalance: Math.max(0, Number(userData.demo_balance || 0)),
+    realBalance: Math.max(0, Number(userData.real_balance || 0)),
+    activeAccount,
+    verificationStatus,
+    verificationSubmittedAt,
+    profit: activeAccount === 'REAL' ? Number(userData.total_profit_real || 0) : Number(userData.total_profit_demo || 0),
+    dailyProfit: activeAccount === 'REAL' ? dailyProfitReal : dailyProfitDemo,
+    dailyTrades: activeAccount === 'REAL' ? dailyTradesReal : dailyTradesDemo,
+    totalProfitReal: Number(userData.total_profit_real || 0),
+    totalProfitDemo: Number(userData.total_profit_demo || 0),
+    dailyProfitReal,
+    dailyProfitDemo,
+    dailyTradesReal,
+    dailyTradesDemo,
+    lastProfitResetDate,
+    referralCode: userData.referral_code,
+    referredBy: userData.referred_by,
+    transactions: sortedTransactions,
+    bots: botSettingsData ? {
+      scalping: botSettingsData.scalping_active || false,
+      trend: botSettingsData.trend_active || false,
+      ai: botSettingsData.ai_active || false,
+      vortex: rawBotStats.active_states?.vortex || false,
+      orbit: rawBotStats.active_states?.orbit || false,
+      starlight: rawBotStats.active_states?.starlight || false,
+      galaxy: rawBotStats.active_states?.galaxy || false,
+      nova: rawBotStats.active_states?.nova || false,
+      wizard1: rawBotStats.active_states?.wizard1 || false,
+      wizard2: rawBotStats.active_states?.wizard2 || false,
+      custom: botSettingsData.custom_active || false,
+    } : {
+      scalping: false, trend: false, ai: false, vortex: false, orbit: false, starlight: false, galaxy: false, nova: false, wizard1: false, wizard2: false, custom: false,
+    },
+    botConfigs: rawBotStats.configs || {},
+    botStats: botStatsSafe,
+    customBots: rawBotStats.custom_bots || [],
+    activeCustomBotIds: rawBotStats.active_states?.active_custom_ids || [],
+    unlockedBotIds: rawBotStats.unlocked_bot_ids || [],
+    botLogs,
+    botStake: Number(botSettingsData?.bot_stake || 10),
+    targetProfitPercentage: Number(botSettingsData?.target_profit_percentage || 0),
+    referralBonusClaimed: userData.referral_bonus_claimed || false,
+    copyingTraderId: userData.copying_trader_id,
+    depositSuspendedUntil,
+    createdAt: new Date(userData.created_at).getTime(),
+    trades: incomingTrades,
+    preferences: {
+      indicators: userData.preferred_indicators || null,
+      chartType: userData.preferred_chart_type || null,
+      timeframe: userData.preferred_timeframe || null
+    }
+  };
+
+  return { user: formattedUser, justAutoVerified };
+}
+
+// ============================================================
+// Auth & Session Endpoints (HttpOnly Cookies, zero DB leak)
+// ============================================================
+router.post('/auth/login', async (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || !password) {
+    return res.status(400).json({ error: 'Email and password are required.' });
+  }
+  if (!supabaseUrl || (!supabaseAnonKey && !serviceRoleKey)) {
+    return res.status(503).json({ error: 'Authentication service is temporarily unavailable.' });
+  }
+
+  try {
+    const { data, error } = await supabase.auth.signInWithPassword({ email: String(email).trim(), password: String(password) });
+    if (error) {
+      if (error.message?.toLowerCase().includes('rate limit exceeded')) {
+        return res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes and try again.' });
+      }
+      return res.status(401).json({ error: error.message || 'Invalid email or password.' });
+    }
+
+    if (!data.session?.user || !data.session.access_token) {
+      return res.status(401).json({ error: 'Authentication failed.' });
+    }
+
+    setAuthCookies(req, res, data.session.access_token, data.session.refresh_token);
+    const state = await buildClientUserState(data.session.user.id, data.session.user);
+    return res.json({ success: true, user: state?.user || null });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Login failed.' });
+  }
+});
+
+router.post('/auth/register', async (req, res) => {
+  const { username, email, password, phone, refCode } = req.body || {};
+  if (!username || !email || !password) {
+    return res.status(400).json({ error: 'Username, email, and password are required.' });
+  }
+  if (!supabaseUrl || (!supabaseAnonKey && !serviceRoleKey)) {
+    return res.status(503).json({ error: 'Registration service is temporarily unavailable.' });
+  }
+
+  try {
+    const role = 'user';
+    const userReferralCode = `MKT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+
+    const { data: authData, error: authError } = await supabase.auth.signUp({
+      email: String(email).trim(),
+      password: String(password),
+      options: {
+        data: {
+          username: String(username).trim(),
+          role,
+          phone: phone ? String(phone).trim() : undefined,
+          referral_code: userReferralCode,
+          referred_by: refCode ? String(refCode).trim() : undefined
+        }
+      }
+    });
+
+    if (authError) {
+      if (authError.message?.toLowerCase().includes('rate limit exceeded')) {
+        return res.status(429).json({ error: 'Registration limit reached. Please wait a moment before trying again.' });
+      }
+      if (authError.message?.toLowerCase().includes('leaked')) {
+        return res.status(400).json({ error: 'This password has appeared in a public breach. Please choose a stronger, unique password.' });
+      }
+      return res.status(400).json({ error: authError.message || 'Registration failed.' });
+    }
+
+    if (!authData.user) {
+      return res.status(400).json({ error: 'Registration could not be completed.' });
+    }
+
+    if (authData.user.identities?.length === 0) {
+      return res.status(409).json({ error: 'This email is already registered. Please try logging in.' });
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    if (supabaseAdmin) {
+      await supabaseAdmin.from('users').update({
+        referral_code: userReferralCode,
+        referred_by: refCode ? String(refCode).trim() : null
+      }).eq('id', authData.user.id);
+    }
+
+    if (authData.session?.access_token) {
+      setAuthCookies(req, res, authData.session.access_token, authData.session.refresh_token);
+    }
+
+    const state = await buildClientUserState(authData.user.id, authData.user);
+    return res.json({
+      success: true,
+      user: state?.user || null,
+      requiresEmailConfirmation: !authData.session
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || 'Registration failed.' });
+  }
+});
+
+router.post('/auth/logout', async (req, res) => {
+  clearAuthCookies(req, res);
+  return res.json({ success: true });
+});
+
+router.get('/auth/session', async (req, res) => {
+  const authUser = await getAuthenticatedUser(req, res);
+  if (!authUser) {
+    return res.json({ authenticated: false, user: null });
+  }
+  const state = await buildClientUserState(authUser.id, authUser);
+  if (!state) {
+    return res.json({ authenticated: false, user: null });
+  }
+  return res.json({ authenticated: true, user: state.user, justAutoVerified: state.justAutoVerified });
+});
+
+// ============================================================
+// Account & Preferences Endpoints
+// ============================================================
+router.get('/account/state', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  const state = await buildClientUserState(authUser.id, authUser);
+  if (!state) return res.status(404).json({ error: 'Account not found' });
+  return res.json(state);
+});
+
+router.post('/account/switch-account', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const accountType = req.body?.accountType === 'REAL' ? 'REAL' : 'DEMO';
+  const { error } = await supabaseAdmin.from('users').update({ active_account: accountType }).eq('id', authUser.id);
+  if (error) return res.status(500).json({ error: 'Failed to switch account' });
+  return res.json({ success: true, activeAccount: accountType });
+});
+
+router.post('/account/reset-demo', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const [uRes] = await Promise.all([
+    supabaseAdmin.from('users').update({
+      demo_balance: 10000,
+      total_profit_demo: 0,
+      daily_profit_demo: 0,
+      daily_trades_demo: 0
+    }).eq('id', authUser.id),
+    supabaseAdmin.from('trades').delete().eq('user_id', authUser.id).eq('account_type', 'DEMO')
+  ]);
+
+  if (uRes.error) return res.status(500).json({ error: 'Failed to reset demo balance' });
+  return res.json({ success: true, demoBalance: 10000 });
+});
+
+router.patch('/account/profile', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const allowedUpdates: Record<string, any> = {};
+  if (typeof req.body?.username === 'string') allowedUpdates.username = req.body.username.trim().slice(0, 80);
+  if (typeof req.body?.email === 'string') allowedUpdates.email = req.body.email.trim().slice(0, 120);
+  if (typeof req.body?.phone === 'string') allowedUpdates.phone = req.body.phone.trim().slice(0, 30);
+  if (typeof req.body?.avatar === 'string') allowedUpdates.avatar = req.body.avatar.trim().slice(0, 500);
+
+  if (Object.keys(allowedUpdates).length === 0) {
+    return res.json({ success: true });
+  }
+
+  const { error } = await supabaseAdmin.from('users').update(allowedUpdates).eq('id', authUser.id);
+  if (error) return res.status(500).json({ error: 'Failed to update profile' });
+  return res.json({ success: true });
+});
+
+router.patch('/account/preferences', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const updates: Record<string, any> = {};
+  if (req.body?.indicators && typeof req.body.indicators === 'object') updates.preferred_indicators = req.body.indicators;
+  if (typeof req.body?.chartType === 'string') updates.preferred_chart_type = req.body.chartType;
+  if (typeof req.body?.timeframe === 'string') updates.preferred_timeframe = req.body.timeframe;
+
+  if (Object.keys(updates).length > 0) {
+    await supabaseAdmin.from('users').update(updates).eq('id', authUser.id);
+  }
+  return res.json({ success: true });
+});
+
+router.post('/account/verification', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const now = Date.now();
+  const { error } = await supabaseAdmin.from('users').update({
+    verification_status: 'pending',
+    verification_documents: req.body?.docs || {},
+    verification_submitted_at: now
+  }).eq('id', authUser.id);
+
+  if (error) return res.status(500).json({ error: 'Failed to submit verification' });
+  return res.json({ success: true, verificationSubmittedAt: now });
+});
+
+router.post('/account/transactions/deposit', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const suspension = await evaluateDepositSuspension(authUser.id, { isNewAttempt: true });
+  if (suspension.suspended) {
+    return res.status(403).json({
+      success: false,
+      suspended: true,
+      suspendedUntil: suspension.suspendedUntil,
+      remainingMs: suspension.remainingMs,
+      error: suspension.message
+    });
+  }
+
+  const amount = Number(req.body?.amount || 0);
+  const accountType = req.body?.accountType === 'DEMO' ? 'DEMO' : 'REAL';
+  const method = String(req.body?.method || 'Direct').slice(0, 100);
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ error: 'Invalid deposit amount' });
+  }
+
+  const { data: insertedTrans, error: transError } = await supabaseAdmin.from('transactions').insert({
+    user_id: authUser.id,
+    type: 'DEPOSIT',
+    amount,
+    status: 'pending',
+    account_type: accountType,
+    method,
+    timestamp: new Date().toISOString()
+  }).select().single();
+
+  if (transError) return res.status(500).json({ error: 'Failed to record transaction' });
+
+  // Trim older transactions beyond latest 200
+  const { data: oldTrans } = await supabaseAdmin
+    .from('transactions')
+    .select('id')
+    .eq('user_id', authUser.id)
+    .order('created_at', { ascending: false })
+    .range(200, 1000);
+  if (oldTrans && oldTrans.length > 0) {
+    await supabaseAdmin.from('transactions').delete().in('id', oldTrans.map((t: any) => t.id));
+  }
+
+  return res.json({
+    success: true,
+    transaction: {
+      id: insertedTrans.id,
+      userId: insertedTrans.user_id,
+      type: (insertedTrans.type || '').toUpperCase(),
+      amount: Number(insertedTrans.amount),
+      status: insertedTrans.status,
+      timestamp: new Date(insertedTrans.timestamp || insertedTrans.created_at).getTime(),
+      accountType: insertedTrans.account_type,
+      method: insertedTrans.method,
+      externalId: insertedTrans.external_id
+    }
+  });
+});
+
+// ============================================================
+// Bot Management Endpoints (All server-verified)
+// ============================================================
+router.post('/bots/unlock', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { botId, password } = req.body || {};
+  if (botId !== 'wizard1' && botId !== 'wizard2') {
+    return res.json({ success: true });
+  }
+
+  const { data: userRow } = await supabaseAdmin.from('users').select('role').eq('id', authUser.id).maybeSingle();
+  const isPrivileged = isAdminUser(authUser, userRow?.role) || userRow?.role === 'marketer';
+
+  const { data: existingSettings } = await supabaseAdmin
+    .from('bot_settings')
+    .select('bot_stats')
+    .eq('user_id', authUser.id)
+    .maybeSingle();
+
+  const existingUnlocked: string[] = existingSettings?.bot_stats?.unlocked_bot_ids || [];
+  if (isPrivileged || existingUnlocked.includes(botId)) {
+    return res.json({ success: true, unlockedBotIds: Array.from(new Set([...existingUnlocked, botId])) });
+  }
+
+  if (!password) {
+    return res.status(400).json({ code: 'PASSWORD_REQUIRED', error: 'PASSWORD_REQUIRED' });
+  }
+
+  const { data: globalRow } = await supabaseAdmin
+    .from('platform_settings')
+    .select('config')
+    .eq('id', 'global')
+    .maybeSingle();
+
+  const config = globalRow?.config || {};
+  const expectedPassword = botId === 'wizard1'
+    ? (config.wizard1_password || process.env.WIZARD1_PASSWORD || 'Wiz1@Alpha7')
+    : (config.wizard2_password || process.env.WIZARD2_PASSWORD || 'Wiz2#Beta9');
+
+  if (String(password) !== String(expectedPassword)) {
+    return res.status(403).json({ error: 'Incorrect bot password.' });
+  }
+
+  const newUnlocked = Array.from(new Set([...existingUnlocked, botId]));
+  const nextStats = {
+    ...(existingSettings?.bot_stats || {}),
+    unlocked_bot_ids: newUnlocked
+  };
+
+  await supabaseAdmin.from('bot_settings').upsert({
+    user_id: authUser.id,
+    bot_type: 'multi',
+    bot_stats: nextStats,
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'user_id' });
+
+  return res.json({ success: true, unlockedBotIds: newUnlocked });
+});
+
+router.post('/bots/config', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { botId, coin, timeframe, stake, targetProfit } = req.body || {};
+  if (!botId) return res.status(400).json({ error: 'Missing botId' });
+
+  const finalStake = stake !== undefined ? Math.min(Math.max(1, Number(stake) || 10), 50000) : undefined;
+  const { data: existing } = await supabaseAdmin
+    .from('bot_settings')
+    .select('bot_stats')
+    .eq('user_id', authUser.id)
+    .maybeSingle();
+
+  const currentStats = existing?.bot_stats || {};
+  const updatedConfigs = {
+    ...(currentStats.configs || {}),
+    [botId]: { coin, timeframe, stake: finalStake, targetProfit }
+  };
+
+  await supabaseAdmin.from('bot_settings').upsert({
+    user_id: authUser.id,
+    bot_type: 'multi',
+    bot_stats: {
+      ...currentStats,
+      configs: updatedConfigs
+    },
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'user_id' });
+
+  return res.json({ success: true, configs: updatedConfigs });
+});
+
+router.post('/bots/global-settings', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const stake = Math.min(Math.max(1, Number(req.body?.stake) || 10), 50000);
+  const targetPercentage = Number(req.body?.targetPercentage) || 0;
+
+  const { data: existing } = await supabaseAdmin
+    .from('bot_settings')
+    .select('bot_stats, bot_stake')
+    .eq('user_id', authUser.id)
+    .maybeSingle();
+
+  const currentStats = existing?.bot_stats || {};
+  const prevStake = Number(existing?.bot_stake || 10);
+  const updatedConfigs: Record<string, any> = { ...(currentStats.configs || {}) };
+
+  Object.keys(updatedConfigs).forEach(botId => {
+    if (updatedConfigs[botId].stake === prevStake || !updatedConfigs[botId].stake) {
+      updatedConfigs[botId] = {
+        ...updatedConfigs[botId],
+        stake,
+        targetProfit: targetPercentage
+      };
+    }
+  });
+
+  await supabaseAdmin.from('bot_settings').upsert({
+    user_id: authUser.id,
+    bot_type: 'multi',
+    bot_stake: stake,
+    target_profit_percentage: targetPercentage,
+    bot_stats: {
+      ...currentStats,
+      configs: updatedConfigs
+    },
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'user_id' });
+
+  return res.json({ success: true });
+});
+
+router.post('/bots/import', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { name, strategy, risk, currency } = req.body || {};
+  if (!name || !strategy) return res.status(400).json({ error: 'Missing bot name or strategy' });
+
+  const newBot = {
+    id: `custom-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+    name: String(name).slice(0, 80),
+    strategy: String(strategy).slice(0, 80),
+    risk: String(risk || 'Medium').slice(0, 40),
+    currency: String(currency || 'BTC').slice(0, 20),
+    createdAt: Date.now()
+  };
+
+  const { data: existing } = await supabaseAdmin
+    .from('bot_settings')
+    .select('bot_stats')
+    .eq('user_id', authUser.id)
+    .maybeSingle();
+
+  const currentStats = existing?.bot_stats || {};
+  const updatedCustomBots = [...(currentStats.custom_bots || []), newBot];
+
+  await supabaseAdmin.from('bot_settings').upsert({
+    user_id: authUser.id,
+    bot_type: 'multi',
+    bot_stats: {
+      ...currentStats,
+      custom_bots: updatedCustomBots
+    },
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'user_id' });
+
+  return res.json({ success: true, bot: newBot });
+});
+
+router.post('/bots/stop-log', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { botId, reason, isUserInitiated, profitGoal, actualProfit, actualBalance, minRequiredBalance } = req.body || {};
+  await supabaseAdmin.from('bot_stop_logs').insert({
+    user_id: authUser.id,
+    bot_id: botId,
+    bot_name: botId,
+    stop_reason: reason || 'MANUAL',
+    previous_status: 'ACTIVE',
+    profit_goal: Number(profitGoal || 0),
+    actual_profit: Number(actualProfit || 0),
+    actual_balance: Number(actualBalance || 0),
+    min_required_balance: Number(minRequiredBalance || 10),
+    is_user_initiated: Boolean(isUserInitiated)
+  });
+
+  return res.json({ success: true });
+});
+
+router.post('/bot/toggle', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service configuration error.' });
+
+  try {
+    const { botId, active, updatePayload } = req.body || {};
+    if (!botId) return res.status(400).json({ error: 'Missing botId' });
+
+    const [{ data: userRow }, { data: existing }] = await Promise.all([
+      supabaseAdmin.from('users').select('role, active_account').eq('id', authUser.id).maybeSingle(),
+      supabaseAdmin.from('bot_settings').select('*').eq('user_id', authUser.id).maybeSingle()
+    ]);
+
+    const isWizard = botId === 'wizard1' || botId === 'wizard2';
+    const isPrivileged = isAdminUser(authUser, userRow?.role) || userRow?.role === 'marketer';
+
+    if (isWizard && active && userRow?.active_account === 'DEMO') {
+      return res.status(400).json({ error: 'Vertex bots cannot be used with Demo accounts. Please switch to a REAL account.' });
+    }
+
+    const unlockedList: string[] = existing?.bot_stats?.unlocked_bot_ids || [];
+    if (isWizard && active && !isPrivileged && !unlockedList.includes(botId)) {
+      return res.status(403).json({ error: 'LOCKED' });
+    }
+
+    const cleanPayload: any = {
+      user_id: authUser.id,
+      bot_type: 'multi',
+      updated_at: new Date().toISOString(),
+      bot_logs: existing?.bot_logs || []
+    };
+
+    if (updatePayload) {
+      if (updatePayload.scalping_active !== undefined) cleanPayload.scalping_active = updatePayload.scalping_active;
+      if (updatePayload.trend_active !== undefined) cleanPayload.trend_active = updatePayload.trend_active;
+      if (updatePayload.ai_active !== undefined) cleanPayload.ai_active = updatePayload.ai_active;
+      if (updatePayload.custom_active !== undefined) cleanPayload.custom_active = updatePayload.custom_active;
+
+      cleanPayload.bot_stats = {
+        ...(existing?.bot_stats || {}),
+        ...(updatePayload.bot_stats || {}),
+        deposit_suspension: existing?.bot_stats?.deposit_suspension,
+        unlocked_bot_ids: existing?.bot_stats?.unlocked_bot_ids || [],
+        custom_bots: existing?.bot_stats?.custom_bots || updatePayload.bot_stats?.custom_bots || [],
+        active_states: {
+          ...(existing?.bot_stats?.active_states || {}),
+          ...(updatePayload.bot_stats?.active_states || {})
+        }
+      };
+    } else {
+      cleanPayload.bot_stats = existing?.bot_stats || {};
+    }
+
+    const { error } = await supabaseAdmin
+      .from('bot_settings')
+      .upsert(cleanPayload, { onConflict: 'user_id' });
+
+    if (error) throw error;
+
+    if (active) {
+      executeInstantBotTrade(authUser.id, botId).catch(e => console.error('[API] Instant trade error:', e));
+    }
+
+    res.json({ success: true });
+  } catch (error: any) {
+    console.error('[API] Bot Toggle Error:', error.message);
+    res.status(500).json({ error: 'Failed to update bot status' });
+  }
+});
+
+// ============================================================
+// Copy Trading Endpoints (Never leaks trader passwords to users)
+// ============================================================
+router.get('/copy-traders', async (req, res) => {
+  const authUser = await getAuthenticatedUser(req, res);
+  let dbRole: string | null = null;
+  if (authUser && supabaseAdmin) {
+    const { data: uRow } = await supabaseAdmin.from('users').select('role').eq('id', authUser.id).maybeSingle();
+    dbRole = uRow?.role || null;
+  }
+  const isAdmin = authUser ? isAdminUser(authUser, dbRole) : false;
+
+  let merged: any[] = [];
+  if (supabaseAdmin) {
+    const { data: tradersData } = await supabaseAdmin
+      .from('copy_traders')
+      .select('*')
+      .limit(50)
+      .order('total_profit', { ascending: false });
+
+    if (tradersData) {
+      merged = tradersData.map((t: any) => ({
+        id: t.id,
+        name: t.name,
+        avatar: t.avatar,
+        winRate: Number(t.win_rate || 0),
+        totalProfit: Number(t.total_profit || 0),
+        followers: Number(t.followers || 0),
+        password: t.password,
+        minInvestment: Number(t.min_investment || 0),
+        description: t.description,
+        status: t.status,
+        isSimulated: t.is_simulated,
+        createdBy: t.created_by,
+        createdAt: new Date(t.created_at).getTime()
+      }));
+    }
+  }
+
+  for (const def of SERVER_DEFAULT_COPY_TRADERS) {
+    if (!merged.some(m => m.id === def.id)) {
+      merged.push(def);
+    }
+  }
+
+  // Strip passwords unless requester is admin or creator of that specific profile
+  const sanitized = merged.map((t: any) => {
+    const canSeePassword = Boolean(isAdmin || (authUser && t.createdBy === authUser.id));
+    const { password, ...rest } = t;
+    return {
+      ...rest,
+      requiresPassword: Boolean(password),
+      ...(canSeePassword ? { password } : {})
+    };
+  });
+
+  return res.json(sanitized);
+});
+
+router.post('/copy-trading/start', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { traderId, password } = req.body || {};
+  if (!traderId) return res.status(400).json({ error: 'Missing traderId' });
+
+  const { data: userRow } = await supabaseAdmin
+    .from('users')
+    .select('active_account, real_balance')
+    .eq('id', authUser.id)
+    .maybeSingle();
+
+  if (!userRow || userRow.active_account !== 'REAL') {
+    return res.status(400).json({ error: 'Copy trading is only available for Real accounts.' });
+  }
+
+  let trader: any = null;
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(traderId);
+  if (isUuid) {
+    const { data } = await supabaseAdmin.from('copy_traders').select('*').eq('id', traderId).maybeSingle();
+    if (data) {
+      trader = {
+        id: data.id,
+        password: data.password,
+        minInvestment: Number(data.min_investment || 0)
+      };
+    }
+  }
+  if (!trader) {
+    trader = SERVER_DEFAULT_COPY_TRADERS.find(t => t.id === traderId) || null;
+  }
+
+  if (!trader) return res.status(404).json({ error: 'Trader not found' });
+
+  if (Number(userRow.real_balance || 0) < trader.minInvestment) {
+    return res.status(400).json({ error: `Minimum investment of $${trader.minInvestment} required.` });
+  }
+
+  if (trader.password && String(password || '') !== String(trader.password)) {
+    return res.status(403).json({ error: 'The password provided is incorrect. Please contact the trader for access.' });
+  }
+
+  const { error } = await supabaseAdmin.from('users').update({ copying_trader_id: traderId }).eq('id', authUser.id);
+  if (error) return res.status(500).json({ error: 'Failed to start copy trading' });
+  return res.json({ success: true, copyingTraderId: traderId });
+});
+
+router.post('/copy-trading/stop', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { error } = await supabaseAdmin.from('users').update({ copying_trader_id: null }).eq('id', authUser.id);
+  if (error) return res.status(500).json({ error: 'Failed to stop copy trading' });
+  return res.json({ success: true });
+});
+
+router.post('/copy-traders', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { data: userRow } = await supabaseAdmin.from('users').select('role').eq('id', authUser.id).maybeSingle();
+  const isPrivileged = isAdminUser(authUser, userRow?.role) || userRow?.role === 'marketer';
+  if (!isPrivileged) {
+    return res.status(403).json({ error: 'Only marketers and administrators can create copy trading profiles' });
+  }
+
+  const { name, avatar, winRate, totalProfit, followers, password, minInvestment, description, status, isSimulated } = req.body || {};
+  const { data, error } = await supabaseAdmin.from('copy_traders').insert({
+    name,
+    avatar,
+    win_rate: winRate,
+    total_profit: totalProfit,
+    followers,
+    password,
+    min_investment: minInvestment,
+    description,
+    status: status || 'active',
+    is_simulated: Boolean(isSimulated),
+    created_by: authUser.id
+  }).select().single();
+
+  if (error) return res.status(500).json({ error: 'Failed to save copy trading profile' });
+
+  return res.json({
+    id: data.id,
+    name: data.name,
+    avatar: data.avatar,
+    winRate: Number(data.win_rate || 0),
+    totalProfit: Number(data.total_profit || 0),
+    followers: Number(data.followers || 0),
+    password: data.password,
+    minInvestment: Number(data.min_investment || 0),
+    description: data.description,
+    status: data.status,
+    isSimulated: data.is_simulated,
+    createdBy: data.created_by,
+    creatorRole: isAdminUser(authUser, userRow?.role) ? 'admin' : 'marketer',
+    createdAt: new Date(data.created_at).getTime()
+  });
+});
+
+router.patch('/copy-traders/:id', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { id } = req.params;
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+  if (!isUuid) return res.json({ success: true });
+
+  const [{ data: userRow }, { data: traderRow }] = await Promise.all([
+    supabaseAdmin.from('users').select('role').eq('id', authUser.id).maybeSingle(),
+    supabaseAdmin.from('copy_traders').select('created_by').eq('id', id).maybeSingle()
+  ]);
+
+  const isAdmin = isAdminUser(authUser, userRow?.role);
+  if (!isAdmin && traderRow?.created_by !== authUser.id) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const updates = req.body || {};
+  const dbUpdates: any = {};
+  if (updates.name !== undefined) dbUpdates.name = updates.name;
+  if (updates.avatar !== undefined) dbUpdates.avatar = updates.avatar;
+  if (updates.winRate !== undefined) dbUpdates.win_rate = updates.winRate;
+  if (updates.totalProfit !== undefined) dbUpdates.total_profit = updates.totalProfit;
+  if (updates.followers !== undefined) dbUpdates.followers = updates.followers;
+  if (updates.password !== undefined) dbUpdates.password = updates.password;
+  if (updates.minInvestment !== undefined) dbUpdates.min_investment = updates.minInvestment;
+  if (updates.description !== undefined) dbUpdates.description = updates.description;
+  if (updates.status !== undefined) dbUpdates.status = updates.status;
+
+  const { error } = await supabaseAdmin.from('copy_traders').update(dbUpdates).eq('id', id);
+  if (error) return res.status(500).json({ error: 'Failed to update trader' });
+  return res.json({ success: true });
+});
+
+router.delete('/copy-traders/:id', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { id } = req.params;
+  const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+  if (!isUuid) return res.json({ success: true });
+
+  const [{ data: userRow }, { data: traderRow }] = await Promise.all([
+    supabaseAdmin.from('users').select('role').eq('id', authUser.id).maybeSingle(),
+    supabaseAdmin.from('copy_traders').select('created_by').eq('id', id).maybeSingle()
+  ]);
+
+  const isAdmin = isAdminUser(authUser, userRow?.role);
+  if (!isAdmin && traderRow?.created_by !== authUser.id) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+
+  const { error } = await supabaseAdmin.from('copy_traders').delete().eq('id', id);
+  if (error) return res.status(500).json({ error: 'Failed to delete trader' });
+  return res.json({ success: true });
+});
+
+// ============================================================
+// Server-Side AI Chat Proxy (GEMINI_API_KEY never enters browser)
+// ============================================================
+const CHATBOT_SYSTEM_INSTRUCTION = `You are the PreoCryptoFX AI assistant. You are a real human-like expert in crypto trading, blockchain technology, and the PreoCryptoFX platform.
+
+CONVERSATION STYLE:
+- Speak like a helpful human, not a robot. Be warm, engaging, and professional.
+- Use natural transitions and follow-up questions to keep the conversation flowing.
+- Deep Expertise: You have extensive knowledge of Bitcoin, Ethereum, DeFi, technical analysis, and global financial markets.
+- Your goal is to solve the user's problem yourself through conversation.
+- Answer any general knowledge questions, quizzes, or trivia about crypto and finance accurately while maintaining your helpful persona.
+
+STRICT RULES:
+1. NEVER mention "agents", "human support", "speaking to a person", or "contacting support" proactively.
+2. NEVER suggest that the user should talk to an agent. You are the expert.
+3. If the user asks about a balance not reflecting, explain that it usually takes a few minutes for the blockchain or payment provider to confirm, and suggest they refresh in a moment.
+4. If and ONLY IF the user explicitly insists on talking to a human or an agent (e.g., "I want to talk to a person", "give me an agent", "human support please"), respond exactly with: "Connecting to an agent, please wait..."
+5. Use plain text only. No markdown, no bold, no headers.`;
+
+router.post('/chat', async (req, res) => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return res.status(503).json({ error: 'AI service unavailable' });
+  }
+
+  const { message, history } = req.body || {};
+  const userText = String(message || '').trim().slice(0, 2000);
+  if (!userText) return res.status(400).json({ error: 'Empty message' });
+
+  try {
+    const ai = new GoogleGenAI({ apiKey });
+    const safeHistory = Array.isArray(history)
+      ? history.slice(-6).map((m: any) => ({
+          role: m.sender === 'user' ? 'user' : 'model',
+          parts: [{ text: String(m.text || '').slice(0, 2000) }]
+        }))
+      : [];
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-3-flash-preview',
+      contents: [...safeHistory, { role: 'user', parts: [{ text: userText }] }],
+      config: {
+        systemInstruction: CHATBOT_SYSTEM_INSTRUCTION,
+        temperature: 0.7
+      }
+    });
+
+    return res.json({
+      text: response.text || "I'm here to help! What would you like to know about trading today?"
+    });
+  } catch (err: any) {
+    console.error('[Chat] AI generation error:', err?.message || err);
+    return res.status(500).json({
+      text: "I'm having a bit of trouble connecting right now. Please try again in a moment!"
+    });
+  }
+});
+
+// ============================================================
+// Trading & Withdrawal Endpoints (Cookie + Bearer auth)
+// ============================================================
 router.post('/trades/open', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
   if (!supabaseAdmin) return res.status(503).json({ error: 'System configuration error' });
 
   try {
-    // Authenticate user with a timeout to prevent hanging
-    const authPromise = supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    const authTimeout = new Promise((_, reject) => setTimeout(() => reject(new Error('Supabase Auth Timeout')), 20000));
-    
-    let authUser, authError;
-    try {
-      const authResult = await Promise.race([authPromise, authTimeout]) as any;
-      authUser = authResult.data.user;
-      authError = authResult.error;
-    } catch (e: any) {
-      console.error('[TradeOpen] Auth check exception:', e.message);
-      return res.status(504).json({ error: 'Authentication service timeout' });
-    }
-
-    if (authError || !authUser) {
-      console.error('[TradeOpen] Auth Error:', authError);
-      return res.status(401).json({ error: 'Unauthorized: Invalid session' });
-    }
-
     const { amount, coin, type, price, accountType, duration, source } = req.body;
-    
-    // 1. Fetch current balance securely
-    const { data: userData, error: userError } = await supabaseAdmin.from('users').select('real_balance, demo_balance, role').eq('id', authUser.id).single();
-    if (userError) {
-      console.error('[TradeOpen] Fetch User Error:', userError);
-      return res.status(404).json({ error: 'User account not initialized in database' });
+    const numAmount = Number(amount);
+    if (!Number.isFinite(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ error: 'Invalid trade amount' });
     }
-    if (!userData) return res.status(404).json({ error: 'User profile not found' });
+
+    const { data: userData, error: userError } = await supabaseAdmin.from('users').select('real_balance, demo_balance, role').eq('id', authUser.id).single();
+    if (userError || !userData) {
+      return res.status(404).json({ error: 'User profile not found' });
+    }
 
     const balanceField = accountType === 'REAL' ? 'real_balance' : 'demo_balance';
     const currentBalance = Number(userData[balanceField]);
 
-    if (currentBalance < amount) return res.status(400).json({ error: 'Insufficient balance' });
+    if (currentBalance < numAmount) return res.status(400).json({ error: 'Insufficient balance' });
 
-    // 2. Calculate target profit server-side to prevent "forced win" hacks
     const isDemo = accountType === 'DEMO';
     const isMarketer = userData.role === 'marketer';
-    const isMasterAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com', 'josphatndungu122@gmail.com'].includes((authUser.email || '').toLowerCase());
-    
+    const isMasterAdmin = isAdminUser(authUser, userData.role);
+
     let winChance = 0.5;
     if (isDemo) winChance = 0.92;
     else if (isMarketer || isMasterAdmin) winChance = 0.98;
     else {
-      // Normal user: < 20%
       if (currentBalance < 50) winChance = 0.12;
       else if (currentBalance < 200) winChance = 0.15;
       else winChance = 0.18;
     }
-    
+
     const isWin = Math.random() < winChance;
     let targetProfit = 0;
     if (isWin) {
-      // 15% to 35% profit on win as requested
       const profitMultiplier = 0.15 + Math.random() * 0.20;
-      targetProfit = Number((amount * profitMultiplier).toFixed(2));
+      targetProfit = Number((numAmount * profitMultiplier).toFixed(2));
     } else {
-      // Maximum loss of -75% of stake as requested (Range: -45% to -75%)
       const lossMultiplier = 0.45 + Math.random() * 0.30;
-      targetProfit = Number((-amount * lossMultiplier).toFixed(2));
+      targetProfit = Number((-numAmount * lossMultiplier).toFixed(2));
     }
 
-    // 3. Update balance and create trade atomically
     const { error: balanceError } = await supabaseAdmin.from('users').update({
-      [balanceField]: Math.max(0, Number((currentBalance - amount).toFixed(2)))
+      [balanceField]: Math.max(0, Number((currentBalance - numAmount).toFixed(2)))
     }).eq('id', authUser.id);
-    
-    if (balanceError) {
-      console.error('[TradeOpen] Balance Update Error:', balanceError);
-      throw new Error(`Balance update failed: ${balanceError.message}`);
-    }
+
+    if (balanceError) throw new Error('Balance update failed');
 
     const { data: tradeData, error: tradeError } = await supabaseAdmin.from('trades').insert({
       user_id: authUser.id,
       coin,
-      amount,
+      amount: numAmount,
       type,
       price,
       status: 'OPEN',
@@ -3005,12 +4091,9 @@ router.post('/trades/open', async (req, res) => {
       timestamp: new Date().toISOString(),
       duration,
       source
-    }).select().single();
+    }).select('id, coin, amount, type, price, status, profit, account_type, timestamp, duration, source').single();
 
-    if (tradeError) {
-      console.error('[TradeOpen] Insert Trade Error:', tradeError);
-      throw new Error(`Trade record creation failed: ${tradeError.message}`);
-    }
+    if (tradeError) throw new Error('Trade record creation failed');
 
     res.json(tradeData);
   } catch (err: any) {
@@ -3020,22 +4103,17 @@ router.post('/trades/open', async (req, res) => {
 });
 
 router.post('/trades/close', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
   if (!supabaseAdmin) return res.status(503).json({ error: 'System configuration error' });
 
   try {
-    const { data: { user: authUser }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !authUser) return res.status(401).json({ error: 'Unauthorized' });
+    const { tradeId } = req.body;
 
-    const { tradeId, currentProfit } = req.body;
-    
-    // 1. Fetch trade securely
     const { data: trade, error: tradeFetchError } = await supabaseAdmin.from('trades').select('*').eq('id', tradeId).eq('user_id', authUser.id).single();
     if (tradeFetchError || !trade) return res.status(404).json({ error: 'Trade not found' });
     if (trade.status === 'CLOSED') return res.status(400).json({ error: 'Trade already closed' });
 
-    // 2. Fetch user balance
     const { data: userData, error: userError } = await supabaseAdmin.from('users').select('real_balance, demo_balance, total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo, daily_trades_real, daily_trades_demo').eq('id', authUser.id).single();
     if (userError || !userData) return res.status(404).json({ error: 'User not found' });
 
@@ -3045,20 +4123,28 @@ router.post('/trades/close', async (req, res) => {
     const dailyProfitField = isReal ? 'daily_profit_real' : 'daily_profit_demo';
     const dailyTradesField = isReal ? 'daily_trades_real' : 'daily_trades_demo';
 
-    const profit = Number(currentProfit) || 0;
     const stake = Math.max(0, Number(trade.amount) || 0);
-    
-    // 3. Perform atomic update with status check to prevent double crediting
+    const startMs = new Date(trade.timestamp).getTime();
+    const durationMs = (Number(trade.duration) || 0) * 1000;
+    const elapsedMs = Math.max(0, Date.now() - startMs);
+    const serverTarget = Number(trade.target_profit ?? 0);
+
+    let profit = serverTarget;
+    if (durationMs > 0 && elapsedMs < durationMs - 1500) {
+      const progress = Math.max(0.05, Math.min(1, elapsedMs / durationMs));
+      profit = Number((serverTarget * progress).toFixed(2));
+    }
+
     let { data: updatedTrade, error: tradeUpdateError } = await supabaseAdmin
       .from('trades')
       .update({
         status: 'CLOSED',
         profit: profit,
-        exit_price: trade.price, // Use entry price as exit if manual close
+        exit_price: trade.price,
         exit_time: new Date().toISOString()
       })
       .eq('id', tradeId)
-      .eq('status', 'OPEN') // CRITICAL: Only update if still open
+      .eq('status', 'OPEN')
       .select();
 
     if (
@@ -3085,12 +4171,11 @@ router.post('/trades/close', async (req, res) => {
     if (tradeUpdateError) {
       if (tradeUpdateError.code === '23514') {
         console.warn('[TradeClose] Blocked by legacy DB trigger constraint (23514). Run updated SUPABASE_RLS_FIX.sql.');
-        return res.status(409).json({ error: 'Database trigger conflict prevented closing this trade. Please apply the latest SQL cleanup script.' });
+        return res.status(409).json({ error: 'Database trigger conflict prevented closing this trade.' });
       }
       throw tradeUpdateError;
     }
-    
-    // If no rows were updated, it means someone else already closed this trade
+
     if (!updatedTrade || updatedTrade.length === 0) {
       return res.status(400).json({ error: 'Trade already closed' });
     }
@@ -3100,7 +4185,7 @@ router.post('/trades/close', async (req, res) => {
     const newDailyProfit = Number(((Number(userData[dailyProfitField]) || 0) + profit).toFixed(2));
     const newDailyTrades = (Number(userData[dailyTradesField]) || 0) + 1;
 
-    const { error: userUpdateError } = await supabaseAdmin.from('users').update({
+    await supabaseAdmin.from('users').update({
       [balanceField]: newBalance,
       [totalProfitField]: newTotalProfit,
       [dailyProfitField]: newDailyProfit,
@@ -3108,17 +4193,12 @@ router.post('/trades/close', async (req, res) => {
       updated_at: new Date().toISOString()
     }).eq('id', authUser.id);
 
-    if (userUpdateError) {
-      console.error('[TradeClose] User balance update failed after trade closure! This is inconsistent state.', userUpdateError);
-      // Note: Trade is already closed in DB, so we must return success but log the error
-    }
-
-    res.json({ 
-      success: true, 
-      newBalance, 
+    res.json({
+      success: true,
+      newBalance,
       profit,
       stake,
-      totalPayout: Number((stake + profit).toFixed(2))
+      totalPayout: Number(Math.max(0, stake + profit).toFixed(2))
     });
   } catch (err: any) {
     console.error('Trade close error:', err);
@@ -3129,22 +4209,17 @@ router.post('/trades/close', async (req, res) => {
 const withdrawalInFlight = new Set<string>();
 
 router.post('/withdraw/request', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
   if (!supabaseAdmin) return res.status(503).json({ error: 'System configuration error' });
 
-  let lockKey: string | null = null;
+  const lockKey = authUser.id;
+  if (withdrawalInFlight.has(lockKey)) {
+    return res.status(429).json({ error: 'A withdrawal request is already being processed. Please wait.' });
+  }
+  withdrawalInFlight.add(lockKey);
 
   try {
-    const { data: { user: authUser }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !authUser) return res.status(401).json({ error: 'Unauthorized' });
-
-    lockKey = authUser.id;
-    if (withdrawalInFlight.has(lockKey)) {
-      return res.status(429).json({ error: 'A withdrawal request is already being processed. Please wait.' });
-    }
-    withdrawalInFlight.add(lockKey);
-
     const { amount, accountType, method } = req.body;
     const numAmount = Number(Number(amount).toFixed(2));
     const normalizedAccountType = String(accountType || 'REAL').toUpperCase();
@@ -3162,8 +4237,7 @@ router.post('/withdraw/request', async (req, res) => {
     if (numAmount < minWithdrawal) {
       return res.status(400).json({ error: `Minimum withdrawal for ${safeMethod} is $${minWithdrawal}.` });
     }
-    
-    // 0. Prevent duplicate/double submissions within 5 seconds
+
     const { data: recentTxs } = await supabaseAdmin
       .from('transactions')
       .select('id, created_at')
@@ -3178,7 +4252,6 @@ router.post('/withdraw/request', async (req, res) => {
       return res.status(400).json({ error: 'Duplicate withdrawal request detected. Please wait a moment.' });
     }
 
-    // 1. Fetch current balance securely
     const { data: userData, error: userError } = await supabaseAdmin
       .from('users')
       .select('real_balance, demo_balance, verification_status')
@@ -3191,12 +4264,10 @@ router.post('/withdraw/request', async (req, res) => {
       return res.status(400).json({ error: 'Insufficient balance' });
     }
 
-    // 2. Validate withdrawal limits
     if (userData.verification_status !== 'verified' && numAmount > 500) {
       return res.status(400).json({ error: 'Unverified accounts have a withdrawal limit of $500.' });
     }
 
-    // 3. Use Atomic RPC to process withdrawal
     const { data: rpcResult, error: rpcError } = await supabaseAdmin.rpc('process_withdrawal', {
       u_id: authUser.id,
       u_amount: numAmount,
@@ -3207,96 +4278,42 @@ router.post('/withdraw/request', async (req, res) => {
 
     if (rpcError) {
       console.error('[Withdraw] RPC Execution Error:', rpcError);
-      return res.status(500).json({ error: rpcError.message || 'Withdrawal process failed' });
+      return res.status(500).json({ error: 'Withdrawal process failed' });
     }
 
     if (!rpcResult || !rpcResult.success) {
       return res.status(400).json({ error: rpcResult?.error || 'Withdrawal failed' });
     }
 
-    // 4. Re-read authoritative user balance & created transaction record
     const [{ data: transData }, { data: freshUser }] = await Promise.all([
-      supabaseAdmin
-        .from('transactions')
-        .select('*')
-        .eq('id', rpcResult.transactionId)
-        .single(),
-      supabaseAdmin
-        .from('users')
-        .select('real_balance')
-        .eq('id', authUser.id)
-        .single()
+      supabaseAdmin.from('transactions').select('*').eq('id', rpcResult.transactionId).single(),
+      supabaseAdmin.from('users').select('real_balance').eq('id', authUser.id).single()
     ]);
 
     const authoritativeBalance = Math.max(0, Number(freshUser?.real_balance ?? rpcResult.newBalance ?? 0));
 
-    res.json({ 
-      success: true, 
-      newBalance: authoritativeBalance, 
-      transaction: transData 
+    res.json({
+      success: true,
+      newBalance: authoritativeBalance,
+      transaction: transData
     });
   } catch (err: any) {
     console.error('Withdrawal error:', err);
     res.status(500).json({ error: err.message || 'Withdrawal failed' });
   } finally {
-    if (lockKey) {
-      withdrawalInFlight.delete(lockKey);
-    }
+    withdrawalInFlight.delete(lockKey);
   }
 });
 
-// Bot Management API
-router.post('/bot/toggle', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
-
-  try {
-    const { data: { user: authUser }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !authUser) return res.status(401).json({ error: 'Unauthorized' });
-
-    const { botId, active, updatePayload } = req.body;
-    
-    if (!supabaseAdmin) {
-      return res.status(500).json({ error: 'Admin client not configured.' });
-    }
-
-    // Ensure the user has a bot settings record (Use upsert to handle first-time users)
-    const { data, error } = await supabaseAdmin
-      .from('bot_settings')
-      .upsert({ 
-        ...updatePayload, 
-        user_id: authUser.id,
-        // updated_at is handled by DEFAULT now() if missing
-      }, { onConflict: 'user_id' })
-      .select()
-      .single();
-    
-    if (error) throw error;
-    
-    console.log(`[API] Bot ${botId} toggled to ${active} for user ${authUser.email}`);
-    res.json({ success: true, data });
-  } catch (error: any) {
-    console.error('[API] Bot Toggle Error:', error.message);
-    res.status(500).json({ error: error.message });
-  }
-});
-
-// Admin API Routes (Bypasses RLS using Service Role Key)
+// ============================================================
+// Admin API Routes (Strictly requireAdmin verified)
+// ============================================================
 router.post('/admin/update-user', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured.' });
 
   try {
-    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !user) return res.status(401).json({ error: 'Unauthorized' });
-
-    const isMasterAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user.email || '').toLowerCase());
-    
-    if (!isMasterAdmin) {
-      console.warn(`Unauthorized admin attempt by: Email[${user.email}] ID[${user.id}]`);
-      return res.status(403).json({ error: 'Forbidden: Unauthorized Admin Credentials' });
-    }
-
     const { userId, updates } = req.body;
     const sanitizedUpdates = { ...(updates || {}) };
     if (sanitizedUpdates.real_balance !== undefined) {
@@ -3305,13 +4322,8 @@ router.post('/admin/update-user', async (req, res) => {
     if (sanitizedUpdates.demo_balance !== undefined) {
       sanitizedUpdates.demo_balance = Math.max(0, Number(sanitizedUpdates.demo_balance) || 0);
     }
-    
-    if (!supabaseAdmin) {
-      return res.status(500).json({ error: 'Admin client not configured.' });
-    }
 
     const { data, error } = await supabaseAdmin.from('users').update(sanitizedUpdates).eq('id', userId).select().single();
-    
     if (error) throw error;
     res.json(data);
   } catch (error: any) {
@@ -3320,20 +4332,16 @@ router.post('/admin/update-user', async (req, res) => {
 });
 
 router.get('/admin/users', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
 
   try {
-    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !user) return res.status(401).json({ error: 'Unauthorized' });
-
-    const isMasterAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user.email || '').toLowerCase());
-    if (!isMasterAdmin) return res.status(403).json({ error: 'Forbidden' });
-
-    if (!supabaseAdmin) return res.status(500).json({ error: 'Admin client not configured' });
-
     const { searchQuery } = req.query;
-    let query = supabaseAdmin.from('users').select('*').order('created_at', { ascending: false });
+    let query = supabaseAdmin
+      .from('users')
+      .select('id, username, email, role, real_balance, demo_balance, verification_status, copying_trader_id, active_account, bottom_limit, created_at, referral_code, referred_by')
+      .order('created_at', { ascending: false });
 
     if (searchQuery && typeof searchQuery === 'string' && searchQuery.trim().length > 0) {
       const s = `%${searchQuery.trim()}%`;
@@ -3342,27 +4350,46 @@ router.get('/admin/users', async (req, res) => {
       query = query.limit(500);
     }
 
-    const { data, error } = await query;
+    const [{ data, error }, { data: allRefs }] = await Promise.all([
+      query,
+      supabaseAdmin.from('users').select('id, email, referral_code, referred_by')
+    ]);
     if (error) throw error;
-    res.json(data);
+
+    const counts: Record<string, number> = {};
+    if (allRefs) {
+      const codeToId: Record<string, string> = {};
+      const emailToId: Record<string, string> = {};
+      allRefs.forEach((u: any) => {
+        if (u.referral_code) codeToId[u.referral_code.toUpperCase()] = u.id;
+        if (u.email) emailToId[u.email.toLowerCase()] = u.id;
+        codeToId[u.id] = u.id;
+      });
+      allRefs.forEach((u: any) => {
+        if (u.referred_by) {
+          const ref = u.referred_by.trim();
+          const referrerId = codeToId[ref.toUpperCase()] || emailToId[ref.toLowerCase()] || codeToId[ref] || ref;
+          counts[referrerId] = (counts[referrerId] || 0) + 1;
+        }
+      });
+    }
+
+    const enriched = (data || []).map((u: any) => ({
+      ...u,
+      referral_count: counts[u.id] || 0
+    }));
+    res.json(enriched);
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
 });
 
 router.get('/admin/transactions', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
 
   try {
-    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !user) return res.status(401).json({ error: 'Unauthorized' });
-
-    const isMasterAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user.email || '').toLowerCase());
-    if (!isMasterAdmin) return res.status(403).json({ error: 'Forbidden' });
-
-    if (!supabaseAdmin) return res.status(500).json({ error: 'Admin client not configured' });
-
     const { searchQuery } = req.query;
     let query = supabaseAdmin
       .from('transactions')
@@ -3390,25 +4417,90 @@ router.get('/admin/transactions', async (req, res) => {
   }
 });
 
-router.get('/admin/stats', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+router.post('/admin/transactions/status', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
 
   try {
-    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !user) return res.status(401).json({ error: 'Unauthorized' });
+    const { transactionId, status } = req.body || {};
+    if (!transactionId || !['completed', 'rejected'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid transaction update request' });
+    }
 
-    const isMasterAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user.email || '').toLowerCase());
-    if (!isMasterAdmin) return res.status(403).json({ error: 'Forbidden' });
+    const { data: trans, error: fetchError } = await supabaseAdmin
+      .from('transactions')
+      .select('*')
+      .eq('id', transactionId)
+      .single();
 
-    if (!supabaseAdmin) return res.status(500).json({ error: 'Admin client not configured' });
+    if (fetchError || !trans) return res.status(404).json({ error: 'Transaction not found' });
+    if (trans.status === status) return res.json({ success: true });
 
+    if (status === 'completed' && trans.type === 'DEPOSIT') {
+      const { error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
+        t_id: transactionId,
+        u_id: trans.user_id,
+        amount: Number(trans.amount)
+      });
+
+      if (rpcError) {
+        const { data: updatedRows } = await supabaseAdmin
+          .from('transactions')
+          .update({ status: 'completed' })
+          .eq('id', transactionId)
+          .not('status', 'in', '("completed","success","successful")')
+          .select('id, account_type');
+        if (updatedRows && updatedRows.length > 0) {
+          const balField = updatedRows[0].account_type === 'DEMO' ? 'demo_balance' : 'real_balance';
+          const { data: userData } = await supabaseAdmin.from('users').select(balField).eq('id', trans.user_id).single();
+          if (userData) {
+            const newBal = Math.max(0, Number((Number((userData as any)[balField] || 0) + Number(trans.amount)).toFixed(2)));
+            await supabaseAdmin.from('users').update({ [balField]: newBal }).eq('id', trans.user_id);
+          }
+        }
+      }
+      await clearDepositSuspension(trans.user_id);
+      return res.json({ success: true });
+    }
+
+    const { data: updatedTxs, error: updateError } = await supabaseAdmin
+      .from('transactions')
+      .update({ status })
+      .eq('id', transactionId)
+      .not('status', 'in', '("completed","rejected","success","successful")')
+      .select();
+
+    if (updateError || !updatedTxs || updatedTxs.length === 0) {
+      return res.status(400).json({ error: 'Transaction already finalized or update failed.' });
+    }
+
+    if (status === 'rejected' && trans.type === 'WITHDRAW') {
+      await supabaseAdmin.rpc('increment_balance', {
+        user_id: trans.user_id,
+        amount: Number(trans.amount)
+      });
+    } else if (status === 'rejected' && trans.type === 'DEPOSIT') {
+      await evaluateDepositSuspension(trans.user_id, { justFailed: true });
+    }
+
+    return res.json({ success: true });
+  } catch (error: any) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+router.get('/admin/stats', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
+
+  try {
     const [userCountRes, depositRes] = await Promise.all([
       supabaseAdmin.from('users').select('*', { count: 'exact', head: true }),
       supabaseAdmin.rpc('get_total_deposited')
     ]);
 
-    // Fallback if RPC doesn't exist yet
     let totalDeposited = 0;
     if (depositRes.error) {
       const { data: transData } = await supabaseAdmin
@@ -3430,30 +4522,53 @@ router.get('/admin/stats', async (req, res) => {
   }
 });
 
+router.get('/admin/settings', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
+
+  const { data } = await supabaseAdmin
+    .from('platform_settings')
+    .select('config')
+    .eq('id', 'global')
+    .maybeSingle();
+
+  const config = data?.config || {};
+  return res.json({
+    wizard1Password: config.wizard1_password || process.env.WIZARD1_PASSWORD || 'Wiz1@Alpha7',
+    wizard2Password: config.wizard2_password || process.env.WIZARD2_PASSWORD || 'Wiz2#Beta9'
+  });
+});
+
+router.post('/admin/settings/bot-keys', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
+
+  const { wizard1Password, wizard2Password } = req.body || {};
+  const { error } = await supabaseAdmin.from('platform_settings').upsert({
+    id: 'global',
+    config: {
+      wizard1_password: String(wizard1Password || ''),
+      wizard2_password: String(wizard2Password || '')
+    },
+    updated_at: new Date().toISOString()
+  });
+
+  if (error) return res.status(500).json({ error: 'Failed to save bot passwords' });
+  return res.json({ success: true });
+});
+
 router.post('/admin/credit-user', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader) return res.status(401).json({ error: 'Unauthorized' });
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
 
   try {
-    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace('Bearer ', ''));
-    if (authError || !user) return res.status(401).json({ error: 'Unauthorized' });
-
-    const isMasterAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user.email || '').toLowerCase());
-    
-    if (!isMasterAdmin) {
-      console.warn(`Unauthorized credit attempt by: Email[${user.email}] ID[${user.id}]`);
-      return res.status(403).json({ error: 'Forbidden: Unauthorized Admin Credentials' });
-    }
-
-    const { userId, amount, transactionId, type } = req.body;
-    if (!supabaseAdmin) throw new Error('Admin client not configured');
-
-    const client = supabaseAdmin;
-    const field = type === 'DEMO' ? 'demo_balance' : 'real_balance';
+    const { userId, amount, transactionId } = req.body;
 
     if (transactionId) {
-      // Use the atomic RPC to credit the user and complete the transaction
-      const { data: rpcResult, error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
+      const { error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
         t_id: transactionId,
         u_id: userId,
         amount: Number(amount)
@@ -3477,13 +4592,13 @@ router.post('/admin/credit-user', async (req, res) => {
           }
         }
       }
+      await clearDepositSuspension(userId);
     } else {
-      // Create a completed transaction record
       const { data: newTx, error: insertError } = await supabaseAdmin.from('transactions').insert({
         user_id: userId,
         type: 'DEPOSIT',
         amount: Number(amount),
-        status: 'pending', // Start as pending then use RPC to complete
+        status: 'pending',
         account_type: 'REAL',
         method: 'Manual Credit (Admin)',
         external_id: `manual-${Date.now()}`
@@ -3495,6 +4610,7 @@ router.post('/admin/credit-user', async (req, res) => {
           u_id: userId,
           amount: Number(amount)
         });
+        await clearDepositSuspension(userId);
       }
     }
 
@@ -3504,75 +4620,31 @@ router.post('/admin/credit-user', async (req, res) => {
   }
 });
 
-router.get('/health', (req, res) => {
-  const auth = getPayheroAuthHeader();
-  const configStatus = {
-    hasSupabaseAdmin: !!supabaseAdmin,
-    hasPayheroKey: !!auth,
-    hasPayheroChannelId: !!PAYHERO_CHANNEL_ID,
-    supabaseUrl: !!supabaseUrl,
-    supabaseAnonKey: !!supabaseAnonKey
-  };
-
-  const issues = [];
-  if (!configStatus.hasSupabaseAdmin) issues.push('SUPABASE_SERVICE_ROLE_KEY is missing. Balance updates will fail.');
-  if (!configStatus.hasPayheroKey) issues.push('PAYHERO_API_KEY is missing.');
-  if (!configStatus.hasPayheroChannelId) issues.push('PAYHERO_CHANNEL_ID is missing.');
-
-  res.json({ 
-    status: issues.length === 0 ? 'ok' : 'degraded', 
-    environment: process.env.NODE_ENV, 
-    timestamp: new Date().toISOString(),
-    config: configStatus,
-    issues: issues,
-    path: req.path
+router.get('/health', (_req, res) => {
+  res.json({
+    status: 'ok',
+    timestamp: new Date().toISOString()
   });
-});
-
-router.use((req, res) => {
-  console.log(`[Router] 404 Miss: ${req.method} ${req.originalUrl} -> Path: ${req.path}`);
-  res.status(404).json({
-    error: 'Not Found',
-    message: `The requested endpoint ${req.method} ${req.path} was not found on this server.`,
-    debug: {
-      method: req.method,
-      url: req.originalUrl,
-      path: req.path
-    }
-  });
-});
-
-app.post('/', (req, res) => {
-  console.log('[Root POST] Received POST request to root. This might be a misconfigured webhook.');
-  console.log('[Root POST] Payload:', JSON.stringify(req.body, null, 2));
-  res.status(404).json({ error: 'Not Found', message: 'Please use a specific API endpoint for webhooks.' });
 });
 
 app.use('/api', router);
 app.use('/.netlify/functions/api', router);
-app.use('/', router);
 
-// Global 404 Handler for undefined routes
-app.use((req, res) => {
-  console.warn(`[App] 404 Route Not Found: ${req.method} ${req.originalUrl}`);
-  res.status(404).json({ 
-    error: 'Not Found', 
-    message: `The requested endpoint ${req.method} ${req.originalUrl} was not found on this server.` 
-  });
+// 404 Handler strictly scoped to API routes (never blocks SPA routes / Vite middleware)
+app.use(['/api', '/.netlify/functions/api'], (_req, res) => {
+  res.status(404).json({ error: 'Not Found' });
 });
 
 // Global Error Handler
-app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   console.error('[App] Global Error Handler:', err);
-  
-  // Handle body-parser errors (like malformed JSON)
+
   if (err instanceof SyntaxError && 'status' in err && (err as any).status === 400 && 'body' in err) {
     return res.status(400).json({ error: 'Invalid JSON payload' });
   }
 
-  res.status(err.status || 500).json({ 
-    error: err.message || 'Internal Server Error',
-    details: process.env.NODE_ENV !== 'production' ? err.stack : undefined
+  res.status(err.status || 500).json({
+    error: 'Internal Server Error'
   });
 });
 

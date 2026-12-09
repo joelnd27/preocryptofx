@@ -108,7 +108,6 @@ export default function Trade() {
         const expiryTime = startTime + durationMs;
 
         if (now >= expiryTime) {
-          console.log(`[Auto-Close] Closing expired trade: ${trade.id}`);
           const liveProfit = calculateLiveProfit(trade);
           closeTrade(trade.id, liveProfit);
         }
@@ -313,10 +312,8 @@ export default function Trade() {
 
   const handleTrade = async (type: 'BUY' | 'SELL', source: 'MANUAL' | 'SIGNAL' = 'MANUAL') => {
     setSelectedType(type);
-    console.log('handleTrade triggered with type:', type, 'source:', source);
     const currentPrice = prices[selectedCoin.symbol] || 50000;
     const tradeAmount = parseFloat(amount);
-    console.log('Trade details:', { coin: selectedCoin.symbol, amount: tradeAmount, duration, type, source });
 
     if (isNaN(tradeAmount) || tradeAmount <= 0) {
       setAlertConfig({
@@ -339,7 +336,6 @@ export default function Trade() {
     }
     
     const currentBalance = user?.activeAccount === 'REAL' ? user?.realBalance : user?.demoBalance;
-    console.log('Current balance:', currentBalance);
 
     if (tradeAmount > (currentBalance || 0)) {
       setAlertConfig({
@@ -376,7 +372,6 @@ export default function Trade() {
     };
 
     try {
-      console.log('Calling addTrade from Trade.tsx');
       await addTrade(newTrade, true);
       setAmount('');
       
@@ -396,7 +391,6 @@ export default function Trade() {
         }
       }, 100);
     } catch (error: any) {
-      console.error('Error in handleTrade:', error);
       setAlertConfig({
         isOpen: true,
         title: 'Trade Error',
@@ -426,30 +420,20 @@ export default function Trade() {
     const steppedElapsed = Math.floor(elapsed / updateStepMs) * updateStepMs;
     const progress = Math.min(1, steppedElapsed / durationMs);
 
-    const targetProfit = trade.targetProfit || 0;
     const stake = trade.amount;
-
-    // If actual time is over, show final result
-    if (now >= startTime + durationMs) return targetProfit;
 
     // Use a deterministic seed based on the trade ID to keep fluctuations consistent
     const seed = trade.id.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-    
-    // Base trend using quantized progress
-    const baseTrend = targetProfit * Math.pow(progress, 1.2);
+    const fluctuationScale = stake * 0.2;
 
-    // Fluctuations using quantized progress
-    const fluctuationScale = stake * 0.25; 
-    
     const wave1 = Math.sin(progress * 12 + seed);
     const wave2 = Math.cos(progress * 30 + seed * 1.3);
     const wave3 = Math.sin(progress * 60 + seed * 1.7);
-    
-    const noise = (wave1 * 0.5 + wave2 * 0.3 + wave3 * 0.2) * fluctuationScale * (1 - progress);
-    const initialSpread = -stake * 0.02 * (1 - progress); 
 
-    const liveProfit = baseTrend + noise + initialSpread;
-    
+    const noise = (wave1 * 0.5 + wave2 * 0.3 + wave3 * 0.2) * fluctuationScale;
+    const initialSpread = -stake * 0.02 * (1 - progress);
+    const liveProfit = noise + initialSpread;
+
     return Number(liveProfit.toFixed(2));
   };
 
@@ -479,8 +463,8 @@ export default function Trade() {
     // High confidence signals give users confidence to auto-execute
     try {
       await handleTrade(aiSignal.type, 'SIGNAL');
-    } catch (error) {
-      console.error('Signal trade failed:', error);
+    } catch {
+      // Handled inside handleTrade
     }
   };
 

@@ -37,8 +37,8 @@ class RouteErrorBoundary extends React.Component<{ children: React.ReactNode }, 
     return { hasError: true, message: error?.message || 'Unexpected rendering error' };
   }
 
-  componentDidCatch(error: Error) {
-    console.error('[App] Route ErrorBoundary caught error:', error);
+  componentDidCatch(_error: Error) {
+    // Handled by fallback UI
   }
 
   render() {
@@ -65,15 +65,23 @@ class RouteErrorBoundary extends React.Component<{ children: React.ReactNode }, 
   }
 }
 
+function AuthLoadingScreen() {
+  return (
+    <div className="min-h-screen flex items-center justify-center bg-background text-foreground">
+      <div className="w-10 h-10 border-4 border-primary/20 border-t-primary rounded-full animate-spin" />
+    </div>
+  );
+}
+
 function ProtectedRoute({ children, adminOnly = false }: { children: React.ReactNode, adminOnly?: boolean }) {
-  const { user } = useStore();
-  
+  const { user, isAuthLoading } = useStore();
+
+  if (isAuthLoading) return <AuthLoadingScreen />;
   if (!user) return <Navigate to="/login" />;
-  
-  const isAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user?.email || '').toLowerCase());
-  
+
+  const isAdmin = user?.role === 'admin';
   if (adminOnly && !isAdmin) return <Navigate to="/dashboard" />;
-  
+
   return <>{children}</>;
 }
 
@@ -83,11 +91,11 @@ function AdminRedirector({ children }: { children: React.ReactNode }) {
   const location = useLocation();
 
   useEffect(() => {
-    const isAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user?.email || '').toLowerCase());
+    const isAdmin = user?.role === 'admin';
     if (isAdmin && location.pathname === '/dashboard') {
       navigate('/admin', { replace: true });
     }
-  }, [user?.email, user?.id, location.pathname, navigate]);
+  }, [user?.role, user?.id, location.pathname, navigate]);
 
   return <>{children}</>;
 }
@@ -95,8 +103,8 @@ function AdminRedirector({ children }: { children: React.ReactNode }) {
 import PWAInstallBanner from './components/PWAInstallBanner.tsx';
 
 export default function App() {
-  const { user, resetDemoBalance } = useStore();
-  const isAdmin = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com'].includes((user?.email || '').toLowerCase());
+  const { user, isAuthLoading } = useStore();
+  const isAdmin = user?.role === 'admin';
   const [alertConfig, setAlertConfig] = React.useState({
     isOpen: false,
     title: '',
@@ -121,8 +129,6 @@ export default function App() {
         message: 'Your account has been successfully verified. You now have full access to all features.',
         type: 'success'
       });
-      // Optional: Force a small refresh of the user state if needed, 
-      // but useStore already updates the user state.
     };
 
     window.addEventListener('balance-reset', handleBalanceReset);
@@ -142,10 +148,10 @@ export default function App() {
             <AdminRedirector>
               <Routes>
                 <Route path="/" element={<Landing />} />
-                <Route path="/login" element={!user ? <Login /> : <Navigate to={isAdmin ? "/admin" : "/dashboard"} />} />
-                <Route path="/register" element={!user ? <Register /> : <Navigate to={isAdmin ? "/admin" : "/dashboard"} />} />
-                <Route path="/auth" element={!user ? <Register /> : <Navigate to={isAdmin ? "/admin" : "/dashboard"} />} />
-                <Route path="/verify" element={user ? <Verification /> : <Navigate to="/login" />} />
+                <Route path="/login" element={isAuthLoading ? <AuthLoadingScreen /> : (!user ? <Login /> : <Navigate to={isAdmin ? "/admin" : "/dashboard"} />)} />
+                <Route path="/register" element={isAuthLoading ? <AuthLoadingScreen /> : (!user ? <Register /> : <Navigate to={isAdmin ? "/admin" : "/dashboard"} />)} />
+                <Route path="/auth" element={isAuthLoading ? <AuthLoadingScreen /> : (!user ? <Register /> : <Navigate to={isAdmin ? "/admin" : "/dashboard"} />)} />
+                <Route path="/verify" element={isAuthLoading ? <AuthLoadingScreen /> : (user ? <Verification /> : <Navigate to="/login" />)} />
                 
                 {/* Protected Routes */}
                 <Route path="/dashboard" element={<ProtectedRoute><DashboardLayout><Dashboard /></DashboardLayout></ProtectedRoute>} />

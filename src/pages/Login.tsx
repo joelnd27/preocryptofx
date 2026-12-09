@@ -23,7 +23,6 @@ export default function Login() {
       // No need for local isAdmin check anymore as useStore handles the role correctly after sync
       navigate('/dashboard');
     } catch (err: any) {
-      console.error('Login error:', err);
       let errorMessage = err.message;
       
       // Handle cases where the error message is empty, an empty object string, or undefined

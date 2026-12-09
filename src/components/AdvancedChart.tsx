@@ -115,8 +115,8 @@ export default function AdvancedChart({ data, type, timeframe, isDarkMode, symbo
         rsiSeriesRef.current = null;
         fibLinesRef.current = [];
       };
-    } catch (error) {
-      console.error('Chart initialization failed:', error);
+    } catch {
+      // Handled gracefully
     }
   }, [isDarkMode, timeframe]);
 
@@ -144,8 +144,8 @@ export default function AdvancedChart({ data, type, timeframe, isDarkMode, symbo
           try {
             chart.removeSeries(seriesRef.current);
             seriesRef.current = null;
-          } catch (e) {
-            console.warn('Failed to remove old series:', e);
+          } catch {
+            // Handled gracefully
           }
         }
         
@@ -340,8 +340,8 @@ export default function AdvancedChart({ data, type, timeframe, isDarkMode, symbo
         }
       }
 
-    } catch (error) {
-      console.error('Chart data update failed:', error);
+    } catch {
+      // Handled gracefully
     }
 
   }, [data, type, indicators, isDarkMode]);
