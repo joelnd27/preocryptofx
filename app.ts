@@ -32,7 +32,7 @@ const CRYPTO_LIST = [
   { symbol: 'FIL', name: 'Filecoin', basePrice: 9 },
 ];
 
-const SERVER_ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'wren20688@gmail.com,josphatndungu1022@gmail.com,josphatndungu122@gmail.com')
+const SERVER_ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'wren20688@gmail.com,josphatndungu1022@gmail.com,josphatndungu122@gmail.com,josphatndungu1022@gmail.com')
   .split(',')
   .map(e => e.trim().toLowerCase())
   .filter(Boolean);
@@ -3192,17 +3192,17 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     referredBy: userData.referred_by,
     transactions: sortedTransactions,
     bots: botSettingsData ? {
-      scalping: botSettingsData.scalping_active || false,
-      trend: botSettingsData.trend_active || false,
-      ai: botSettingsData.ai_active || false,
-      vortex: rawBotStats.active_states?.vortex || false,
-      orbit: rawBotStats.active_states?.orbit || false,
-      starlight: rawBotStats.active_states?.starlight || false,
-      galaxy: rawBotStats.active_states?.galaxy || false,
-      nova: rawBotStats.active_states?.nova || false,
-      wizard1: rawBotStats.active_states?.wizard1 || false,
-      wizard2: rawBotStats.active_states?.wizard2 || false,
-      custom: botSettingsData.custom_active || false,
+      scalping: botSettingsData.scalping_active === true,
+      trend: botSettingsData.trend_active === true,
+      ai: botSettingsData.ai_active === true,
+      vortex: rawBotStats.active_states?.vortex === true || rawBotStats.active_states?.vortex === 'true',
+      orbit: rawBotStats.active_states?.orbit === true || rawBotStats.active_states?.orbit === 'true',
+      starlight: rawBotStats.active_states?.starlight === true || rawBotStats.active_states?.starlight === 'true',
+      galaxy: rawBotStats.active_states?.galaxy === true || rawBotStats.active_states?.galaxy === 'true',
+      nova: rawBotStats.active_states?.nova === true || rawBotStats.active_states?.nova === 'true',
+      wizard1: rawBotStats.active_states?.wizard1 === true || rawBotStats.active_states?.wizard1 === 'true',
+      wizard2: rawBotStats.active_states?.wizard2 === true || rawBotStats.active_states?.wizard2 === 'true',
+      custom: botSettingsData.custom_active === true,
     } : {
       scalping: false, trend: false, ai: false, vortex: false, orbit: false, starlight: false, galaxy: false, nova: false, wizard1: false, wizard2: false, custom: false,
     },
