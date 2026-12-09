@@ -72,7 +72,8 @@ function parseCookies(req: express.Request): Record<string, string> {
 function isHttpsRequest(req: express.Request): boolean {
   const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
   const origin = String(req.headers.origin || '').toLowerCase();
-  return req.secure || forwardedProto.includes('https') || origin.startsWith('https://');
+  const referer = String(req.headers.referer || '').toLowerCase();
+  return req.secure || forwardedProto.includes('https') || origin.startsWith('https://') || referer.startsWith('https://');
 }
 
 function setAuthCookies(req: express.Request, res: express.Response, accessToken: string, refreshToken?: string | null) {
@@ -2996,38 +2997,71 @@ const SERVER_DEFAULT_COPY_TRADERS = [
   { id: 't10', name: 'Stable Earner', avatar: '📈', winRate: 97.2, totalProfit: 2100.55, followers: 750, minInvestment: 100, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 0.4), password: process.env.COPY_TRADER_PASS_T10 || 'stable', description: 'Consistent returns using market neutral strategies.' },
 ];
 
-async function buildClientUserState(userId: string, authUser?: { id?: string; email?: string } | null) {
-  if (!supabaseAdmin) return null;
+async function buildClientUserState(userId: string, authUser?: { id?: string; email?: string; user_metadata?: any } | null) {
+  if (!supabaseAdmin) {
+    console.error('[Auth-State] supabaseAdmin is not configured.');
+    return null;
+  }
 
-  const { data: userData, error } = await supabaseAdmin
-    .from('users')
-    .select(`
-      id, username, email, phone, avatar, role, demo_balance, real_balance,
-      active_account, verification_status, verification_submitted_at,
-      total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo,
-      daily_trades_real, daily_trades_demo, last_profit_reset_date,
-      referral_code, referred_by, referral_bonus_claimed, copying_trader_id,
-      preferred_indicators, preferred_chart_type, preferred_timeframe,
-      created_at,
-      trades(
-        id, coin, amount, type, price, status, profit,
-        timestamp, account_type, source, duration
-      ),
-      bot_settings(scalping_active, trend_active, ai_active, custom_active, bot_stats, bot_logs, bot_stake, target_profit_percentage, updated_at)
-    `)
-    .eq('id', userId)
-    .order('timestamp', { foreignTable: 'trades', ascending: false })
-    .limit(100, { foreignTable: 'trades' })
-    .maybeSingle();
+  const [userRes, tradesRes, botSettingsRes, transRes] = await Promise.all([
+    supabaseAdmin.from('users').select('*').eq('id', userId).maybeSingle(),
+    supabaseAdmin
+      .from('trades')
+      .select('*')
+      .eq('user_id', userId)
+      .order('timestamp', { ascending: false })
+      .limit(100),
+    supabaseAdmin
+      .from('bot_settings')
+      .select('*')
+      .eq('user_id', userId)
+      .order('updated_at', { ascending: false })
+      .limit(1),
+    supabaseAdmin
+      .from('transactions')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(200)
+  ]);
 
-  if (error || !userData) return null;
+  let userData = userRes.data;
+  if (userRes.error) {
+    console.error('[Auth-State] Error querying public.users:', userRes.error.message);
+    return null;
+  }
 
-  const { data: transactionsData } = await supabaseAdmin
-    .from('transactions')
-    .select('id, user_id, type, amount, status, timestamp, created_at, account_type, method, external_id')
-    .eq('user_id', userId)
-    .order('created_at', { ascending: false })
-    .limit(200);
+  if (!userData && authUser?.id) {
+    const email = authUser.email || '';
+    const meta = authUser.user_metadata || {};
+    const defaultRefCode = meta.referral_code || `MKT-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+    const newProfile: Record<string, any> = {
+      id: authUser.id,
+      email,
+      username: meta.username || (email ? email.split('@')[0] : 'Trader'),
+      role: isAdminUser(authUser) ? 'admin' : 'user',
+      demo_balance: 10000,
+      real_balance: 0,
+      active_account: 'DEMO',
+      verification_status: 'not_verified',
+      referral_code: defaultRefCode
+    };
+    const { data: insertedUser, error: insertErr } = await supabaseAdmin
+      .from('users')
+      .upsert(newProfile, { onConflict: 'id' })
+      .select('*')
+      .single();
+    if (insertErr) {
+      console.error('[Auth-State] Error creating missing public.users profile:', insertErr.message);
+      return null;
+    }
+    userData = insertedUser;
+  }
+
+  if (!userData) return null;
+
+  const transactionsData = transRes.data || [];
+  const tradesData = tradesRes.data || [];
 
   let justAutoVerified = false;
   let verificationStatus = userData.verification_status || 'not_verified';
@@ -3047,9 +3081,7 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     }
   }
 
-  const botSettingsData = Array.isArray(userData.bot_settings)
-    ? [...userData.bot_settings].sort((a: any, b: any) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())[0]
-    : userData.bot_settings;
+  const botSettingsData = Array.isArray(botSettingsRes.data) ? botSettingsRes.data[0] : botSettingsRes.data;
 
   const today = new Date().toISOString().split('T')[0];
   let dailyProfitReal = Number(userData.daily_profit_real || 0);
@@ -3110,7 +3142,7 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
       externalId: t.external_id
     }));
 
-  const incomingTrades = (userData.trades || []).map((t: any) => ({
+  const incomingTrades = (tradesData || []).map((t: any) => ({
     id: t.id,
     coin: t.coin,
     amount: Number(t.amount),
@@ -3138,7 +3170,7 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     id: userData.id,
     username: userData.username,
     email: userData.email,
-    phone: userData.phone,
+    phone: userData.phone || userData.phone_number,
     avatar: userData.avatar,
     role: computedRole,
     demoBalance: Math.max(0, Number(userData.demo_balance || 0)),
@@ -3224,7 +3256,10 @@ router.post('/auth/login', async (req, res) => {
 
     setAuthCookies(req, res, data.session.access_token, data.session.refresh_token);
     const state = await buildClientUserState(data.session.user.id, data.session.user);
-    return res.json({ success: true, user: state?.user || null });
+    if (!state?.user) {
+      return res.status(500).json({ error: 'Unable to load account profile. Please try again.' });
+    }
+    return res.json({ success: true, user: state.user });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Login failed.' });
   }

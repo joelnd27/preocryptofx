@@ -9,8 +9,19 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export default defineConfig({
-  // Note: Vite [websocket] connection errors in the console are expected and benign in this environment.
   plugins: [
+    {
+      name: 'disable-hmr-websocket',
+      apply: 'serve',
+      transform(code, id) {
+        if (id.includes('vite/dist/client/client.mjs')) {
+          return code.replace(
+            'let wsTransport = createWebSocketModuleRunnerTransport(',
+            'return { async connect() {}, async disconnect() {}, send() {} }; let wsTransport = createWebSocketModuleRunnerTransport('
+          );
+        }
+      },
+    },
     react(),
     tailwindcss(),
     VitePWA({
@@ -99,6 +110,9 @@ export default defineConfig({
     })
   ],
   base: '/',
+  server: {
+    hmr: false,
+  },
   build: {
     outDir: 'dist',
     emptyOutDir: true,
