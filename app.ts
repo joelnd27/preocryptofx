@@ -186,10 +186,17 @@ async function requireAdmin(req: express.Request, res: express.Response) {
     dbRole = data?.role || null;
   }
 
-  if (!isAdminUser(authUser, dbRole)) {
+  const isConfigAdmin = isAdminUser(authUser, dbRole);
+  if (!isConfigAdmin) {
     res.status(403).json({ error: 'Forbidden' });
     return null;
   }
+
+  // If config admin but DB role is not 'admin', promote in DB automatically
+  if (supabaseAdmin && dbRole !== 'admin' && isAdminUser(authUser)) {
+    await supabaseAdmin.from('users').update({ role: 'admin', verification_status: 'verified' }).eq('id', authUser.id);
+  }
+
   return authUser;
 }
 
@@ -3745,6 +3752,14 @@ router.post('/bot/toggle', async (req, res) => {
       if (updatePayload.ai_active !== undefined) cleanPayload.ai_active = updatePayload.ai_active;
       if (updatePayload.custom_active !== undefined) cleanPayload.custom_active = updatePayload.custom_active;
 
+      if (botId === 'scalping') cleanPayload.scalping_active = Boolean(active);
+      if (botId === 'trend') cleanPayload.trend_active = Boolean(active);
+      if (botId === 'ai') cleanPayload.ai_active = Boolean(active);
+      if (botId === 'custom') cleanPayload.custom_active = Boolean(active);
+
+      const existingActiveStates = existing?.bot_stats?.active_states || {};
+      const payloadActiveStates = updatePayload.bot_stats?.active_states || {};
+
       cleanPayload.bot_stats = {
         ...(existing?.bot_stats || {}),
         ...(updatePayload.bot_stats || {}),
@@ -3752,12 +3767,25 @@ router.post('/bot/toggle', async (req, res) => {
         unlocked_bot_ids: existing?.bot_stats?.unlocked_bot_ids || [],
         custom_bots: existing?.bot_stats?.custom_bots || updatePayload.bot_stats?.custom_bots || [],
         active_states: {
-          ...(existing?.bot_stats?.active_states || {}),
-          ...(updatePayload.bot_stats?.active_states || {})
+          ...existingActiveStates,
+          ...payloadActiveStates,
+          [botId]: Boolean(active)
         }
       };
     } else {
-      cleanPayload.bot_stats = existing?.bot_stats || {};
+      if (botId === 'scalping') cleanPayload.scalping_active = Boolean(active);
+      if (botId === 'trend') cleanPayload.trend_active = Boolean(active);
+      if (botId === 'ai') cleanPayload.ai_active = Boolean(active);
+      if (botId === 'custom') cleanPayload.custom_active = Boolean(active);
+
+      const existingActiveStates = existing?.bot_stats?.active_states || {};
+      cleanPayload.bot_stats = {
+        ...(existing?.bot_stats || {}),
+        active_states: {
+          ...existingActiveStates,
+          [botId]: Boolean(active)
+        }
+      };
     }
 
     const { error } = await supabaseAdmin
@@ -4375,7 +4403,7 @@ router.get('/admin/users', async (req, res) => {
     const { searchQuery } = req.query;
     let query = supabaseAdmin
       .from('users')
-      .select('id, username, email, role, real_balance, demo_balance, verification_status, copying_trader_id, active_account, bottom_limit, created_at, referral_code, referred_by')
+      .select('*')
       .order('created_at', { ascending: false });
 
     if (searchQuery && typeof searchQuery === 'string' && searchQuery.trim().length > 0) {
