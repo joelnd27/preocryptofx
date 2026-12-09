@@ -98,7 +98,16 @@ export interface User {
   }[];
   wizardPassword?: string;
   unlockedBotIds?: string[];
+  depositSuspendedUntil?: number | null;
   createdAt: number;
+}
+
+export interface DepositSuspensionStatus {
+  suspended: boolean;
+  suspendedUntil: number | null;
+  remainingMs: number;
+  failedAttempts: number;
+  message: string | null;
 }
 
 export interface Trade {

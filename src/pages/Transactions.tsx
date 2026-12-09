@@ -22,7 +22,7 @@ import {
   Loader2
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import { formatCurrency, cn, getMarketerDeposit } from '../lib/utils';
+import { formatCurrency, cn, getMarketerDeposit, formatDepositSuspensionMessage, formatCountdownClock } from '../lib/utils';
 import { USD_TO_KES, MIN_DEPOSIT_USD, MIN_WITHDRAWAL_USD, WITHDRAWAL_EXCHANGE_RATE } from '../types.ts';
 import AlertModal from '../components/AlertModal';
 
@@ -31,6 +31,7 @@ export default function Transactions() {
     user, 
     addTransaction, 
     processDeposit,
+    checkDepositSuspension,
     checkPaymentStatus,
     refreshData
   } = useStore();
@@ -48,6 +49,8 @@ export default function Transactions() {
   const [currentTxRef, setCurrentTxRef] = useState<string | null>(null);
   const [paymentStatus, setPaymentStatus] = useState<'IDLE' | 'SUCCESS' | 'FAILED' | 'REJECTED' | 'CANCELLED' | 'VERIFYING'>('IDLE');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [suspendedUntil, setSuspendedUntil] = useState<number | null>(user?.depositSuspendedUntil || null);
+  const [nowTick, setNowTick] = useState<number>(Date.now());
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'ALL' | 'DEPOSIT' | 'WITHDRAW'>('ALL');
   const [currentWithdrawalRate, setCurrentWithdrawalRate] = useState(WITHDRAWAL_EXCHANGE_RATE);
@@ -62,6 +65,46 @@ export default function Transactions() {
     message: '',
     type: 'info'
   });
+
+  useEffect(() => {
+    if (user?.depositSuspendedUntil && user.depositSuspendedUntil > Date.now()) {
+      setSuspendedUntil(user.depositSuspendedUntil);
+    } else if (user?.depositSuspendedUntil === null) {
+      setSuspendedUntil(null);
+    }
+  }, [user?.depositSuspendedUntil]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    let active = true;
+    checkDepositSuspension().then((status) => {
+      if (!active || !status) return;
+      if (status.suspended && status.suspendedUntil && status.suspendedUntil > Date.now()) {
+        setSuspendedUntil(status.suspendedUntil);
+      } else {
+        setSuspendedUntil(null);
+      }
+    });
+    return () => { active = false; };
+  }, [user?.id, isModalOpen, modalType, checkDepositSuspension]);
+
+  useEffect(() => {
+    if (!suspendedUntil || suspendedUntil <= Date.now()) return;
+    setNowTick(Date.now());
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNowTick(current);
+      if (current >= suspendedUntil) {
+        setSuspendedUntil(null);
+        clearInterval(timer);
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [suspendedUntil]);
+
+  const liveSuspensionRemainingMs = suspendedUntil ? Math.max(0, suspendedUntil - nowTick) : 0;
+  const isDepositSuspended = liveSuspensionRemainingMs > 0;
+  const liveSuspensionMessage = isDepositSuspended ? formatDepositSuspensionMessage(liveSuspensionRemainingMs) : null;
 
   useEffect(() => {
     // Slightly randomize withdrawal rate around 129.58
@@ -140,6 +183,7 @@ export default function Transactions() {
 
             if (isSuccess) {
               console.log('[Transactions] Payment SUCCESS detected via polling');
+              setSuspendedUntil(null);
               setPaymentStatus('SUCCESS');
               setCurrentTxRef(null);
               refreshData();
@@ -147,11 +191,22 @@ export default function Transactions() {
               console.log('[Transactions] Payment FAILURE/CANCELLATION detected via polling');
               const isUserCancelled = messageLower.includes('cancel') || statusLower.includes('cancel');
               setPaymentStatus(isUserCancelled ? 'CANCELLED' : 'FAILED');
-              
-              const displayMsg = isUserCancelled 
-                ? 'Payment was cancelled on your phone.'
-                : (result.message || result.error || 'Payment failed or was cancelled.');
-              setErrorMessage(displayMsg);
+
+              if (result.suspended && result.suspendedUntil && Number(result.suspendedUntil) > Date.now()) {
+                const untilMs = Number(result.suspendedUntil);
+                setSuspendedUntil(untilMs);
+                setErrorMessage(result.suspensionMessage || formatDepositSuspensionMessage(untilMs - Date.now()));
+              } else {
+                const displayMsg = isUserCancelled 
+                  ? 'Payment was cancelled on your phone.'
+                  : (result.message || result.error || 'Payment failed or was cancelled.');
+                setErrorMessage(displayMsg);
+                checkDepositSuspension().then((st) => {
+                  if (st?.suspended && st.suspendedUntil && st.suspendedUntil > Date.now()) {
+                    setSuspendedUntil(st.suspendedUntil);
+                  }
+                });
+              }
               setCurrentTxRef(null);
               refreshData();
             } else {
@@ -231,6 +286,16 @@ export default function Transactions() {
     if (isNaN(val) || val <= 0) return;
 
     if (modalType === 'DEPOSIT') {
+      if (isDepositSuspended) {
+        setAlertConfig({
+          isOpen: true,
+          title: 'Deposits Suspended',
+          message: liveSuspensionMessage || "You're suspended. Try again after 24 hours.",
+          type: 'error'
+        });
+        return;
+      }
+
       if (user?.activeAccount === 'DEMO') {
         setAlertConfig({
           isOpen: true,
@@ -303,7 +368,20 @@ export default function Transactions() {
           setAmount('');
         }
       } catch (error: any) {
-        setErrorMessage(error.message || 'An unexpected error occurred.');
+        if (error?.suspended && error?.suspendedUntil && Number(error.suspendedUntil) > Date.now()) {
+          const untilMs = Number(error.suspendedUntil);
+          setSuspendedUntil(untilMs);
+          setErrorMessage(formatDepositSuspensionMessage(untilMs - Date.now()));
+          setPaymentStatus('IDLE');
+        } else {
+          setErrorMessage(error.message || 'An unexpected error occurred.');
+          setPaymentStatus('FAILED');
+          checkDepositSuspension().then((st) => {
+            if (st?.suspended && st.suspendedUntil && st.suspendedUntil > Date.now()) {
+              setSuspendedUntil(st.suspendedUntil);
+            }
+          });
+        }
       } finally {
         setIsProcessing(false);
       }
@@ -744,6 +822,25 @@ export default function Transactions() {
                     </div>
  
                     <form onSubmit={handleTransaction} className="space-y-4">
+                      {modalType === 'DEPOSIT' && isDepositSuspended && (
+                        <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-2xl space-y-2">
+                          <div className="flex items-start gap-2.5">
+                            <XCircle size={18} className="text-red-500 shrink-0 mt-0.5" />
+                            <div className="space-y-1 flex-1">
+                              <p className="text-xs font-bold text-red-600 dark:text-red-400">
+                                {liveSuspensionMessage}
+                              </p>
+                              <p className="text-[10px] text-slate-600 dark:text-slate-400">
+                                Deposits were paused after 4 unsuccessful attempts without a completed transaction.
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center justify-between pt-1.5 border-t border-red-500/20 text-[10px] font-mono font-bold text-red-600 dark:text-red-400">
+                            <span>Remaining Time</span>
+                            <span>{formatCountdownClock(liveSuspensionRemainingMs)}</span>
+                          </div>
+                        </div>
+                      )}
                       <div className="space-y-2">
                         <label className="text-[9px] font-bold text-slate-500 uppercase tracking-wider">Method</label>
                         <div className="grid grid-cols-3 gap-2">
@@ -1024,10 +1121,12 @@ export default function Transactions() {
  
                       <button
                         type="submit"
-                        disabled={isProcessing}
+                        disabled={isProcessing || (modalType === 'DEPOSIT' && isDepositSuspended)}
                         className={cn(
                           "w-full py-2.5 rounded-xl font-bold text-white transition-all shadow-md flex items-center justify-center gap-2 mt-4",
-                          isProcessing ? "bg-slate-700 cursor-not-allowed" : "bg-blue-600 hover:bg-blue-700 shadow-blue-600/10"
+                          (isProcessing || (modalType === 'DEPOSIT' && isDepositSuspended))
+                            ? "bg-slate-700 cursor-not-allowed opacity-70"
+                            : "bg-blue-600 hover:bg-blue-700 shadow-blue-600/10"
                         )}
                       >
                         {isProcessing ? (
@@ -1097,19 +1196,27 @@ export default function Transactions() {
                         </div>
                         <div>
                           <h4 className="text-lg font-bold mb-2">
-                            {paymentStatus === 'REJECTED' ? 'Rejected' : 
+                            {isDepositSuspended ? 'Deposits Suspended' :
+                             paymentStatus === 'REJECTED' ? 'Rejected' : 
                              paymentStatus === 'CANCELLED' ? 'Cancelled' : 'Failed'}
                           </h4>
                           <p className="text-xs text-slate-500 px-4">
-                            {errorMessage || 'Something went wrong with the transaction.'}
+                            {isDepositSuspended
+                              ? liveSuspensionMessage
+                              : (errorMessage || 'Something went wrong with the transaction.')}
                           </p>
+                          {isDepositSuspended && (
+                            <p className="text-[11px] font-mono font-bold text-red-500 mt-2">
+                              Remaining: {formatCountdownClock(liveSuspensionRemainingMs)}
+                            </p>
+                          )}
                         </div>
                         <div className="flex flex-col gap-3 w-full">
                           <button 
                             onClick={() => setPaymentStatus('IDLE')}
                             className="w-full py-2.5 bg-slate-800 text-white text-sm font-bold rounded-xl"
                           >
-                            Try Again
+                            {isDepositSuspended ? 'Back' : 'Try Again'}
                           </button>
                         </div>
                       </>

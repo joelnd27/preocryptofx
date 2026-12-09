@@ -1456,10 +1456,365 @@ router.post(['/oneapp/sync', '/api/oneapp/sync'], async (req, res) => {
 });
 
 
+// Deposit Spam Protection & 24-Hour Suspension Helpers
+const DEPOSIT_SUSPENSION_MAX_ATTEMPTS = 4;
+const DEPOSIT_SUSPENSION_DURATION_MS = 24 * 60 * 60 * 1000; // 24 hours
+const STALE_PENDING_DEPOSIT_MS = 3 * 60 * 1000; // 3 minutes without completion
+
+interface DepositSuspensionRecord {
+  suspendedUntil: number;
+  triggeredAt: number;
+  clearedAt?: number;
+}
+
+const depositSuspensionCache = new Map<string, DepositSuspensionRecord>();
+const depositRequestInFlight = new Set<string>();
+let usersTableSupportsSuspensionColumn: boolean | null = null;
+
+function formatRemainingSuspensionDuration(remainingMs: number): string {
+  const safeMs = Math.max(0, remainingMs);
+
+  // Immediately when suspended (23h 59m+), display "24 hours"
+  if (safeMs >= 23 * 60 * 60 * 1000 + 59 * 60 * 1000) {
+    return '24 hours';
+  }
+
+  if (safeMs >= 60 * 60 * 1000) {
+    const hours = Math.floor(safeMs / (60 * 60 * 1000));
+    const remMinutes = Math.floor((safeMs % (60 * 60 * 1000)) / (60 * 1000));
+    if (remMinutes === 0) {
+      return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+    }
+    return `${hours} ${hours === 1 ? 'hour' : 'hours'} ${remMinutes} ${remMinutes === 1 ? 'minute' : 'minutes'}`;
+  }
+
+  if (safeMs >= 60 * 1000) {
+    const mins = Math.max(1, Math.floor(safeMs / (60 * 1000)));
+    return `${mins} ${mins === 1 ? 'minute' : 'minutes'}`;
+  }
+
+  const secs = Math.max(1, Math.ceil(safeMs / 1000));
+  return `${secs} ${secs === 1 ? 'second' : 'seconds'}`;
+}
+
+function formatDepositSuspensionMessage(remainingMs: number): string {
+  return `You're suspended. Try again after ${formatRemainingSuspensionDuration(remainingMs)}.`;
+}
+
+async function readStoredDepositSuspension(userId: string): Promise<DepositSuspensionRecord | null> {
+  const cached = depositSuspensionCache.get(userId) || null;
+  if (!supabaseAdmin) return cached;
+
+  let best: DepositSuspensionRecord | null = cached;
+  const pickNewer = (candidate: DepositSuspensionRecord | null) => {
+    if (!candidate) return;
+    const bestTs = Math.max(best?.triggeredAt || 0, best?.clearedAt || 0);
+    const candTs = Math.max(candidate.triggeredAt || 0, candidate.clearedAt || 0);
+    if (!best || candTs > bestTs) {
+      best = candidate;
+    }
+  };
+
+  if (usersTableSupportsSuspensionColumn !== false) {
+    try {
+      const { data: uRow, error: uErr } = await supabaseAdmin
+        .from('users')
+        .select('deposit_suspended_until')
+        .eq('id', userId)
+        .maybeSingle();
+
+      if (uErr) {
+        if (
+          uErr.code === '42703' ||
+          uErr.code === 'PGRST204' ||
+          uErr.message?.includes('deposit_suspended_until') ||
+          uErr.message?.includes('column')
+        ) {
+          usersTableSupportsSuspensionColumn = false;
+        }
+      } else {
+        usersTableSupportsSuspensionColumn = true;
+        if (uRow?.deposit_suspended_until) {
+          const untilMs = new Date(uRow.deposit_suspended_until).getTime();
+          if (Number.isFinite(untilMs)) {
+            pickNewer({
+              suspendedUntil: untilMs,
+              triggeredAt: Math.max(0, untilMs - DEPOSIT_SUSPENSION_DURATION_MS)
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore schema probe errors
+    }
+  }
+
+  try {
+    const { data: botRow } = await supabaseAdmin
+      .from('bot_settings')
+      .select('bot_stats')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    const susp = botRow?.bot_stats?.deposit_suspension;
+    if (susp && typeof susp === 'object') {
+      const untilMs = Number(susp.suspendedUntil || 0);
+      const trigMs = Number(susp.triggeredAt || 0);
+      const clearedMs = Number(susp.clearedAt || 0);
+      pickNewer({
+        suspendedUntil: Number.isFinite(untilMs) ? untilMs : 0,
+        triggeredAt: Number.isFinite(trigMs) ? trigMs : 0,
+        clearedAt: Number.isFinite(clearedMs) ? clearedMs : undefined
+      });
+    }
+  } catch {
+    // Ignore read error
+  }
+
+  if (best) {
+    depositSuspensionCache.set(userId, best);
+  }
+  return best;
+}
+
+async function persistDepositSuspension(userId: string, record: DepositSuspensionRecord): Promise<void> {
+  depositSuspensionCache.set(userId, record);
+  if (!supabaseAdmin) return;
+
+  if (usersTableSupportsSuspensionColumn !== false) {
+    try {
+      const untilIso = record.suspendedUntil > Date.now() ? new Date(record.suspendedUntil).toISOString() : null;
+      const { error } = await supabaseAdmin
+        .from('users')
+        .update({ deposit_suspended_until: untilIso })
+        .eq('id', userId);
+      if (error) {
+        if (
+          error.code === '42703' ||
+          error.code === 'PGRST204' ||
+          error.message?.includes('deposit_suspended_until') ||
+          error.message?.includes('column')
+        ) {
+          usersTableSupportsSuspensionColumn = false;
+        }
+      } else {
+        usersTableSupportsSuspensionColumn = true;
+      }
+    } catch {
+      // Ignore optional column write errors
+    }
+  }
+
+  try {
+    const { data: existing } = await supabaseAdmin
+      .from('bot_settings')
+      .select('bot_stats')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    const nextStats = {
+      ...(existing?.bot_stats || {}),
+      deposit_suspension: {
+        suspendedUntil: record.suspendedUntil,
+        triggeredAt: record.triggeredAt,
+        clearedAt: record.clearedAt || 0
+      }
+    };
+
+    await supabaseAdmin.from('bot_settings').upsert({
+      user_id: userId,
+      bot_type: 'multi',
+      bot_stats: nextStats,
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'user_id' });
+  } catch (err: any) {
+    console.warn('[Deposit-Guard] Failed persisting suspension to bot_settings:', err.message);
+  }
+}
+
+async function clearDepositSuspension(userId: string): Promise<void> {
+  const now = Date.now();
+  await persistDepositSuspension(userId, {
+    suspendedUntil: 0,
+    triggeredAt: 0,
+    clearedAt: now
+  });
+}
+
+async function evaluateDepositSuspension(
+  userId: string,
+  options?: { isNewAttempt?: boolean; justFailed?: boolean }
+): Promise<{
+  suspended: boolean;
+  suspendedUntil: number | null;
+  remainingMs: number;
+  failedAttempts: number;
+  message: string | null;
+}> {
+  if (!userId) {
+    return { suspended: false, suspendedUntil: null, remainingMs: 0, failedAttempts: 0, message: null };
+  }
+
+  const now = Date.now();
+  const stored = await readStoredDepositSuspension(userId);
+
+  if (stored && stored.suspendedUntil > now) {
+    const remainingMs = stored.suspendedUntil - now;
+    return {
+      suspended: true,
+      suspendedUntil: stored.suspendedUntil,
+      remainingMs,
+      failedAttempts: DEPOSIT_SUSPENSION_MAX_ATTEMPTS,
+      message: formatDepositSuspensionMessage(remainingMs)
+    };
+  }
+
+  if (!supabaseAdmin) {
+    return { suspended: false, suspendedUntil: null, remainingMs: 0, failedAttempts: 0, message: null };
+  }
+
+  try {
+    const { data: depositTxs, error } = await supabaseAdmin
+      .from('transactions')
+      .select('id, status, created_at, timestamp, updated_at')
+      .eq('user_id', userId)
+      .eq('type', 'DEPOSIT')
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error || !depositTxs || depositTxs.length === 0) {
+      return { suspended: false, suspendedUntil: null, remainingMs: 0, failedAttempts: 0, message: null };
+    }
+
+    const depositTxsAsc = [...depositTxs].sort((a: any, b: any) => {
+      const ta = new Date(a.created_at || a.timestamp || 0).getTime();
+      const tb = new Date(b.created_at || b.timestamp || 0).getTime();
+      return ta - tb;
+    });
+
+    const watermark = Math.max(stored?.suspendedUntil || 0, stored?.clearedAt || 0);
+
+    let streak = 0;
+    let lastFailedAt = 0;
+    let virtualSuspendedUntil = 0;
+
+    for (const tx of depositTxsAsc) {
+      const createdMs = new Date(tx.created_at || tx.timestamp || 0).getTime();
+      const updatedMs = new Date(tx.updated_at || tx.created_at || tx.timestamp || 0).getTime();
+      const txCreated = Number.isFinite(createdMs) ? createdMs : 0;
+      const txEnd = Math.max(txCreated, Number.isFinite(updatedMs) ? updatedMs : 0);
+      if (!txEnd || txEnd <= watermark) continue;
+
+      if (virtualSuspendedUntil > 0) {
+        if (txCreated < virtualSuspendedUntil) {
+          continue;
+        } else {
+          // 24h cooldown elapsed before this transaction
+          virtualSuspendedUntil = 0;
+          streak = 0;
+          lastFailedAt = 0;
+        }
+      }
+
+      const st = (tx.status || '').toLowerCase();
+      if (st === 'completed' || st === 'success' || st === 'successful') {
+        streak = 0;
+        lastFailedAt = 0;
+        virtualSuspendedUntil = 0;
+      } else if (st === 'rejected' || st === 'failed' || st === 'cancelled' || st === 'canceled') {
+        streak += 1;
+        lastFailedAt = txEnd;
+        if (streak >= DEPOSIT_SUSPENSION_MAX_ATTEMPTS) {
+          virtualSuspendedUntil = lastFailedAt + DEPOSIT_SUSPENSION_DURATION_MS;
+        }
+      } else if (st === 'pending') {
+        if (options?.isNewAttempt || (now - txCreated >= STALE_PENDING_DEPOSIT_MS)) {
+          streak += 1;
+          lastFailedAt = Math.max(txEnd, txCreated);
+          if (streak >= DEPOSIT_SUSPENSION_MAX_ATTEMPTS) {
+            const triggerAnchor =
+              options?.isNewAttempt && (now - lastFailedAt < STALE_PENDING_DEPOSIT_MS)
+                ? now
+                : lastFailedAt;
+            virtualSuspendedUntil = triggerAnchor + DEPOSIT_SUSPENSION_DURATION_MS;
+          }
+        }
+      }
+    }
+
+    if (virtualSuspendedUntil > now) {
+      const triggeredAt = virtualSuspendedUntil - DEPOSIT_SUSPENSION_DURATION_MS;
+      await persistDepositSuspension(userId, {
+        suspendedUntil: virtualSuspendedUntil,
+        triggeredAt
+      });
+      const remainingMs = virtualSuspendedUntil - now;
+      return {
+        suspended: true,
+        suspendedUntil: virtualSuspendedUntil,
+        remainingMs,
+        failedAttempts: streak,
+        message: formatDepositSuspensionMessage(remainingMs)
+      };
+    }
+
+    return {
+      suspended: false,
+      suspendedUntil: null,
+      remainingMs: 0,
+      failedAttempts: streak,
+      message: null
+    };
+  } catch (err: any) {
+    console.warn('[Deposit-Guard] Error evaluating suspension:', err.message);
+    return { suspended: false, suspendedUntil: null, remainingMs: 0, failedAttempts: 0, message: null };
+  }
+}
+
+// Check current deposit suspension status for a user (used by UI live countdown)
+router.get(['/deposit/status/:userId', '/api/deposit/status/:userId'], async (req, res) => {
+  const { userId } = req.params;
+  if (!userId) {
+    return res.status(400).json({ success: false, error: 'Missing userId' });
+  }
+  const status = await evaluateDepositSuspension(userId);
+  return res.json({
+    success: true,
+    ...status
+  });
+});
+
 // PayHero STK Push Initiation
 router.post(['/payhero/stk-push', '/payhero/stk-push/', '/api/payhero/stk-push', '/stk-push', '/api/stk-push'], async (req, res) => {
   console.log(`[PayHero] STK Push Route hit:`, req.body);
   const { amount, userId, phone, customer_name, username } = req.body;
+
+  if (!userId) {
+    return res.status(400).json({ success: false, error: 'User identification required for deposit.' });
+  }
+
+  if (depositRequestInFlight.has(userId)) {
+    return res.status(429).json({
+      success: false,
+      error: 'A deposit request is already being processed. Please wait a moment.'
+    });
+  }
+  depositRequestInFlight.add(userId);
+
+  try {
+    // 0. Block suspended users BEFORE touching DB inserts or PayHero gateway
+    const suspension = await evaluateDepositSuspension(userId, { isNewAttempt: true });
+    if (suspension.suspended) {
+      console.warn(`[PayHero] Blocked deposit for suspended user ${userId}: ${suspension.message}`);
+      return res.status(403).json({
+        success: false,
+        suspended: true,
+        suspendedUntil: suspension.suspendedUntil,
+        remainingMs: suspension.remainingMs,
+        error: suspension.message,
+        message: suspension.message
+      });
+    }
   
   const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
   const usdAmount = parseFloat(String(amount || 0));
@@ -1468,10 +1823,6 @@ router.post(['/payhero/stk-push', '/payhero/stk-push/', '/api/payhero/stk-push',
   if (usdAmount < 16) {
     console.warn(`[PayHero] Amount too low: $${usdAmount}`);
     return res.status(400).json({ success: false, error: 'Minimum deposit is $16' });
-  }
-
-  if (!userId) {
-    return res.status(400).json({ success: false, error: 'User identification required for deposit.' });
   }
 
   const rawPhone = phone || '';
@@ -1619,11 +1970,27 @@ router.post(['/payhero/stk-push', '/payhero/stk-push/', '/api/payhero/stk-push',
       }
     }
 
-    const userMsg = typeof errorDetails === 'object'
-      ? (errorDetails.message || errorDetails.error || 'Failed to initiate M-Pesa payment with PayHero.')
-      : (error.message || 'Failed to initiate M-Pesa payment with PayHero.');
+    const suspAfterFail = await evaluateDepositSuspension(userId, { justFailed: true });
 
-    res.status(500).json({ success: false, error: userMsg, details: errorDetails });
+    const userMsg = suspAfterFail.suspended
+      ? suspAfterFail.message
+      : (typeof errorDetails === 'object'
+        ? (errorDetails.message || errorDetails.error || 'Failed to initiate M-Pesa payment with PayHero.')
+        : (error.message || 'Failed to initiate M-Pesa payment with PayHero.'));
+
+    res.status(suspAfterFail.suspended ? 403 : 500).json({
+      success: false,
+      error: userMsg,
+      details: errorDetails,
+      ...(suspAfterFail.suspended ? {
+        suspended: true,
+        suspendedUntil: suspAfterFail.suspendedUntil,
+        remainingMs: suspAfterFail.remainingMs
+      } : {})
+    });
+  }
+  } finally {
+    depositRequestInFlight.delete(userId);
   }
 });
 
@@ -1637,6 +2004,28 @@ router.post(['/finapi/stk-push', '/api/stk-push/'], async (req, res) => {
   if (!phone_number || !amount || !userId) {
     return res.status(400).json({ success: false, error: 'Missing phone_number, amount, or userId' });
   }
+
+  if (depositRequestInFlight.has(userId)) {
+    return res.status(429).json({
+      success: false,
+      error: 'A deposit request is already being processed. Please wait a moment.'
+    });
+  }
+  depositRequestInFlight.add(userId);
+
+  try {
+    const suspension = await evaluateDepositSuspension(userId, { isNewAttempt: true });
+    if (suspension.suspended) {
+      console.warn(`[FinAPI] Blocked deposit for suspended user ${userId}: ${suspension.message}`);
+      return res.status(403).json({
+        success: false,
+        suspended: true,
+        suspendedUntil: suspension.suspendedUntil,
+        remainingMs: suspension.remainingMs,
+        error: suspension.message,
+        message: suspension.message
+      });
+    }
 
   const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
   const usdAmount = parseFloat(String(amount || 0));
@@ -1720,7 +2109,17 @@ router.post(['/finapi/stk-push', '/api/stk-push/'], async (req, res) => {
           })
           .eq('external_id', reference);
       }
-      res.status(400).json(response.data);
+      const suspAfterReject = await evaluateDepositSuspension(userId, { justFailed: true });
+      res.status(suspAfterReject.suspended ? 403 : 400).json({
+        ...response.data,
+        ...(suspAfterReject.suspended ? {
+          suspended: true,
+          suspendedUntil: suspAfterReject.suspendedUntil,
+          remainingMs: suspAfterReject.remainingMs,
+          error: suspAfterReject.message,
+          message: suspAfterReject.message
+        } : {})
+      });
     }
   } catch (error: any) {
     console.error('[FinAPI] STK Push Error:', error.response?.data || error.message);
@@ -1734,10 +2133,19 @@ router.post(['/finapi/stk-push', '/api/stk-push/'], async (req, res) => {
         .eq('external_id', reference);
     }
 
-    res.status(500).json({ 
+    const suspAfterErr = await evaluateDepositSuspension(userId, { justFailed: true });
+    res.status(suspAfterErr.suspended ? 403 : 500).json({ 
       success: false, 
-      error: error.response?.data?.message || 'Failed to initiate STK push' 
+      error: suspAfterErr.suspended ? suspAfterErr.message : (error.response?.data?.message || 'Failed to initiate STK push'),
+      ...(suspAfterErr.suspended ? {
+        suspended: true,
+        suspendedUntil: suspAfterErr.suspendedUntil,
+        remainingMs: suspAfterErr.remainingMs
+      } : {})
     });
+  }
+  } finally {
+    depositRequestInFlight.delete(userId);
   }
 });
 
@@ -1762,11 +2170,20 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
       const terminalTx = txList?.find(t => t.status === 'completed' || t.status === 'rejected');
       if (terminalTx) {
         console.log(`[FinAPI Verify] Transaction ${transaction_id} already in terminal state (${terminalTx.status}) in DB.`);
+        const susp = terminalTx.status === 'rejected'
+          ? await evaluateDepositSuspension(terminalTx.user_id, { justFailed: true })
+          : { suspended: false, suspendedUntil: null, remainingMs: 0, message: null };
         return res.json({
           success: terminalTx.status === 'completed',
           status: terminalTx.status === 'completed' ? 'Success' : 'Failed',
           message: terminalTx.status === 'completed' ? 'Transaction completed' : 'Transaction rejected',
-          db_status: terminalTx.status
+          db_status: terminalTx.status,
+          ...(susp.suspended ? {
+            suspended: true,
+            suspendedUntil: susp.suspendedUntil,
+            remainingMs: susp.remainingMs,
+            suspensionMessage: susp.message
+          } : {})
         });
       }
       
@@ -1862,6 +2279,7 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
               }
             }
           }
+          await clearDepositSuspension(tx.user_id);
         }
       }
       
@@ -1876,20 +2294,32 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
 
     if (isFailed) {
       console.log(`[FinAPI Verify] Failure detected for ${transaction_id}. Marking as rejected.`);
+      let susp = { suspended: false, suspendedUntil: null as number | null, remainingMs: 0, message: null as string | null };
       if (supabaseAdmin) {
-        await supabaseAdmin.from('transactions')
+        const { data: rejRows } = await supabaseAdmin.from('transactions')
           .update({ 
             status: 'rejected'
           })
           .eq('external_id', transaction_id)
-          .eq('status', 'pending');
+          .eq('status', 'pending')
+          .select('user_id');
+        const uid = rejRows?.[0]?.user_id;
+        if (uid) {
+          susp = await evaluateDepositSuspension(uid, { justFailed: true });
+        }
       }
       return res.json({
         success: false,
         status: 'rejected',
         isFailed: true,
         message: apiData.message || 'Transaction rejected',
-        db_status: 'rejected'
+        db_status: 'rejected',
+        ...(susp.suspended ? {
+          suspended: true,
+          suspendedUntil: susp.suspendedUntil,
+          remainingMs: susp.remainingMs,
+          suspensionMessage: susp.message
+        } : {})
       });
     }
 
@@ -1998,8 +2428,7 @@ router.post(['/finapi/webhook', '/api/finapi/webhook/'], async (req, res) => {
             }
             console.log(`[FinAPI Webhook] Fallback status update successful for user ${tx.user_id}`);
           }
-        }
- else {
+        } else {
           console.log(`[FinAPI Webhook] Balance successfully incremented via RPC for transaction ${tx.id}`);
           // RPC already set status to completed, but we can update method for tracing
           await supabaseAdmin.from('transactions')
@@ -2008,6 +2437,7 @@ router.post(['/finapi/webhook', '/api/finapi/webhook/'], async (req, res) => {
             })
             .eq('id', tx.id);
         }
+        await clearDepositSuspension(tx.user_id);
       } else if (isFailed) {
         console.log(`[FinAPI Webhook] Rejecting transaction ${tx.id} (Status: ${status})`);
         await supabaseAdmin.from('transactions')
@@ -2015,6 +2445,7 @@ router.post(['/finapi/webhook', '/api/finapi/webhook/'], async (req, res) => {
             status: 'rejected'
           })
           .eq('id', tx.id);
+        await evaluateDepositSuspension(tx.user_id, { justFailed: true });
       }
 
     res.json({ success: true });
@@ -2227,11 +2658,13 @@ router.post([
           method: methodLabel
         }).eq('id', tx.id);
       }
+      await clearDepositSuspension(tx.user_id);
     } else if (isFailure) {
       console.log(`[PayHero Callback] Marking transaction ${tx.id} as rejected due to cancellation/failure.`);
       await supabaseAdmin.from('transactions').update({
         status: 'rejected'
       }).eq('id', tx.id);
+      await evaluateDepositSuspension(tx.user_id, { justFailed: true });
     }
 
     return res.json({ success: true, message: 'PayHero callback handled successfully' });
@@ -2286,12 +2719,17 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
       }
 
       if (isRejected) {
+        const susp = await evaluateDepositSuspension(tx.user_id, { justFailed: true });
         return res.json({
           success: true,
           status: 'rejected',
           isSuccess: false,
           isFailed: true,
-          message: 'Payment was cancelled or rejected.'
+          suspended: susp.suspended,
+          suspendedUntil: susp.suspendedUntil,
+          remainingMs: susp.remainingMs,
+          suspensionMessage: susp.message,
+          message: susp.suspended ? susp.message : 'Payment was cancelled or rejected.'
         });
       }
 
@@ -2376,6 +2814,8 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
                 }).eq('id', tx.id);
               }
 
+              await clearDepositSuspension(tx.user_id);
+
               return res.json({
                 success: true,
                 status: 'completed',
@@ -2386,11 +2826,16 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
             } else if (pFailed && tx.status !== 'completed') {
               console.log(`[PayHero Verify] Real-time FAILURE/CANCELLATION detected for ${tx.id}:`, pData.message || pStatus);
               await supabaseAdmin.from('transactions').update({ status: 'rejected' }).eq('id', tx.id);
+              const susp = await evaluateDepositSuspension(tx.user_id, { justFailed: true });
               return res.json({
                 success: true,
                 status: 'rejected',
                 isSuccess: false,
                 isFailed: true,
+                suspended: susp.suspended,
+                suspendedUntil: susp.suspendedUntil,
+                remainingMs: susp.remainingMs,
+                suspensionMessage: susp.message,
                 message: pData.message || pData.ResultDesc || 'Payment was cancelled on your phone.'
               });
             }
@@ -2436,6 +2881,8 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
                   method: methodLabel
                 }).eq('id', tx.id);
               }
+
+              await clearDepositSuspension(tx.user_id);
 
               return res.json({
                 success: true,

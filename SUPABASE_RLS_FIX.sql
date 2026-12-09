@@ -9,6 +9,7 @@ BEGIN
     ALTER TABLE public.users ADD COLUMN IF NOT EXISTS daily_trades_real integer DEFAULT 0;
     ALTER TABLE public.users ADD COLUMN IF NOT EXISTS daily_trades_demo integer DEFAULT 0;
     ALTER TABLE public.users ADD COLUMN IF NOT EXISTS active_account text DEFAULT 'DEMO';
+    ALTER TABLE public.users ADD COLUMN IF NOT EXISTS deposit_suspended_until timestamptz;
     ALTER TABLE public.users ADD COLUMN IF NOT EXISTS updated_at timestamptz DEFAULT now();
 
     -- BOT_SETTINGS Table: Transition to single-record-per-user multi-bot schema

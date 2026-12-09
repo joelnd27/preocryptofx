@@ -5,6 +5,7 @@ import {
   Trade, 
   Transaction, 
   CopyTrader,
+  DepositSuspensionStatus,
   INITIAL_DEMO_BALANCE, 
   INITIAL_REAL_BALANCE, 
   AccountType, 
@@ -18,7 +19,7 @@ import {
   MIN_MANUAL_STOP_BALANCE
 } from '../types.ts';
 import { supabase, isSupabaseConfigured } from '../lib/supabase.ts';
-import { getMarketerDeposit } from '../lib/utils.ts';
+import { getMarketerDeposit, formatDepositSuspensionMessage } from '../lib/utils.ts';
 
 const ADMIN_EMAILS = ['wren20688@gmail.com', 'josphatndungu1022@gmail.com', 'josphatndungu122@gmail.com'];
 const ADMIN_IDS = ['304020c9-3695-4f8f-85fe-9ee12eda8152'];
@@ -548,6 +549,12 @@ export function useStore() {
           referralBonusClaimed: userData.referral_bonus_claimed || false,
           copyingTraderId: userData.copying_trader_id,
           wizardPassword: userData.wizard_password,
+          depositSuspendedUntil: (() => {
+            const colUntil = userData.deposit_suspended_until ? new Date(userData.deposit_suspended_until).getTime() : 0;
+            const statsUntil = Number(botStats?.deposit_suspension?.suspendedUntil || 0);
+            const until = Math.max(Number.isFinite(colUntil) ? colUntil : 0, Number.isFinite(statsUntil) ? statsUntil : 0);
+            return until > Date.now() ? until : null;
+          })(),
           createdAt: new Date(userData.created_at).getTime(),
           trades: finalTrades
         };
@@ -2610,8 +2617,41 @@ export function useStore() {
     return true;
   };
 
+  const checkDepositSuspension = useCallback(async (): Promise<DepositSuspensionStatus | null> => {
+    if (!user?.id) return null;
+    try {
+      const response = await axios.get(`/api/deposit/status/${user.id}`);
+      const data = response.data;
+      if (data && data.success) {
+        const until = data.suspended && data.suspendedUntil ? Number(data.suspendedUntil) : null;
+        setUser(prev => prev ? { ...prev, depositSuspendedUntil: until } : null);
+        return {
+          suspended: Boolean(data.suspended && until && until > Date.now()),
+          suspendedUntil: until,
+          remainingMs: Number(data.remainingMs || 0),
+          failedAttempts: Number(data.failedAttempts || 0),
+          message: data.message || null
+        };
+      }
+      return null;
+    } catch (error: any) {
+      console.warn('[Deposit-Guard] Error fetching deposit status:', error.message);
+      return null;
+    }
+  }, [user?.id]);
+
   const processDeposit = async (amountUsd: number, phone?: string, onSdkError?: (msg: string) => void, onSdkSuccess?: (data: any) => void, onSdkCancel?: (msg?: string) => void) => {
     if (!user) return false;
+
+    const now = Date.now();
+    if (user.depositSuspendedUntil && user.depositSuspendedUntil > now) {
+      const remainingMs = user.depositSuspendedUntil - now;
+      const suspError: any = new Error(formatDepositSuspensionMessage(remainingMs));
+      suspError.suspended = true;
+      suspError.suspendedUntil = user.depositSuspendedUntil;
+      suspError.remainingMs = remainingMs;
+      throw suspError;
+    }
     
     if (amountUsd < MIN_DEPOSIT_USD) {
       throw new Error(`Minimum deposit is $${MIN_DEPOSIT_USD}`);
@@ -2641,6 +2681,19 @@ export function useStore() {
       throw new Error(errorMsg);
     } catch (error: any) {
       const errorData = error.response?.data;
+      if (errorData && typeof errorData === 'object' && errorData.suspended) {
+        const until = Number(errorData.suspendedUntil || 0);
+        const remainingMs = Number(errorData.remainingMs || Math.max(0, until - Date.now()));
+        if (until > Date.now()) {
+          setUser(prev => prev ? { ...prev, depositSuspendedUntil: until } : null);
+        }
+        const suspError: any = new Error(errorData.error || errorData.message || formatDepositSuspensionMessage(remainingMs));
+        suspError.suspended = true;
+        suspError.suspendedUntil = until || null;
+        suspError.remainingMs = remainingMs;
+        throw suspError;
+      }
+
       const serverError = typeof errorData === 'object' ? (errorData.message || errorData.error || errorData.details) : null;
       const errorMsg = serverError || error.message || 'Failed to initiate M-Pesa payment';
       
@@ -2954,6 +3007,7 @@ export function useStore() {
     toggleBot,
     addBotProfit,
     processDeposit,
+    checkDepositSuspension,
     checkPaymentStatus,
     submitVerification,
     refreshData,
