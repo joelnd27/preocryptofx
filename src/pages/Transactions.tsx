@@ -815,16 +815,11 @@ export default function Transactions() {
                     <form onSubmit={handleTransaction} className="space-y-4">
                       {modalType === 'DEPOSIT' && isDepositSuspended && (
                         <div className="p-4 bg-red-500/10 border border-red-500/30 rounded-2xl space-y-2">
-                          <div className="flex items-start gap-2.5">
-                            <XCircle size={18} className="text-red-500 shrink-0 mt-0.5" />
-                            <div className="space-y-1 flex-1">
-                              <p className="text-xs font-bold text-red-600 dark:text-red-400">
-                                {liveSuspensionMessage}
-                              </p>
-                              <p className="text-[10px] text-slate-600 dark:text-slate-400">
-                                Deposits were paused after 4 unsuccessful attempts without a completed transaction.
-                              </p>
-                            </div>
+                          <div className="flex items-center gap-2.5">
+                            <XCircle size={18} className="text-red-500 shrink-0" />
+                            <p className="text-xs font-bold text-red-600 dark:text-red-400">
+                              You're suspended
+                            </p>
                           </div>
                           <div className="flex items-center justify-between pt-1.5 border-t border-red-500/20 text-[10px] font-mono font-bold text-red-600 dark:text-red-400">
                             <span>Remaining Time</span>
@@ -1187,18 +1182,17 @@ export default function Transactions() {
                         </div>
                         <div>
                           <h4 className="text-lg font-bold mb-2">
-                            {isDepositSuspended ? 'Deposits Suspended' :
+                            {isDepositSuspended ? "You're suspended" :
                              paymentStatus === 'REJECTED' ? 'Rejected' : 
                              paymentStatus === 'CANCELLED' ? 'Cancelled' : 'Failed'}
                           </h4>
-                          <p className="text-xs text-slate-500 px-4">
-                            {isDepositSuspended
-                              ? liveSuspensionMessage
-                              : (errorMessage || 'Something went wrong with the transaction.')}
-                          </p>
-                          {isDepositSuspended && (
+                          {isDepositSuspended ? (
                             <p className="text-[11px] font-mono font-bold text-red-500 mt-2">
-                              Remaining: {formatCountdownClock(liveSuspensionRemainingMs)}
+                              Remaining Time: {formatCountdownClock(liveSuspensionRemainingMs)}
+                            </p>
+                          ) : (
+                            <p className="text-xs text-slate-500 px-4">
+                              {errorMessage || 'Something went wrong with the transaction.'}
                             </p>
                           )}
                         </div>

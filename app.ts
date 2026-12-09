@@ -1561,8 +1561,29 @@ function formatRemainingSuspensionDuration(remainingMs: number): string {
   return `${secs} ${secs === 1 ? 'second' : 'seconds'}`;
 }
 
-function formatDepositSuspensionMessage(remainingMs: number): string {
-  return `You're suspended. Try again after ${formatRemainingSuspensionDuration(remainingMs)}.`;
+function formatDepositSuspensionMessage(_remainingMs?: number): string {
+  return "You're suspended.";
+}
+
+function isTransactionFromToday(timestampMs: number, clientTimezoneOffsetMinutes?: number): boolean {
+  if (!timestampMs || !Number.isFinite(timestampMs)) return false;
+  const now = Date.now();
+  // Any attempt older than 24 hours is strictly not from today
+  if (now - timestampMs >= 24 * 60 * 60 * 1000) return false;
+
+  // Check UTC calendar day
+  const nowUtcDay = new Date(now).toISOString().split('T')[0];
+  const txUtcDay = new Date(timestampMs).toISOString().split('T')[0];
+  if (nowUtcDay === txUtcDay) return true;
+
+  // Check user local calendar day if timezone offset (in minutes) is provided
+  if (typeof clientTimezoneOffsetMinutes === 'number' && Number.isFinite(clientTimezoneOffsetMinutes)) {
+    const clientNowDay = new Date(now - clientTimezoneOffsetMinutes * 60 * 1000).toISOString().split('T')[0];
+    const clientTxDay = new Date(timestampMs - clientTimezoneOffsetMinutes * 60 * 1000).toISOString().split('T')[0];
+    if (clientNowDay === clientTxDay) return true;
+  }
+
+  return false;
 }
 
 async function readStoredDepositSuspension(userId: string): Promise<DepositSuspensionRecord | null> {
@@ -1707,7 +1728,7 @@ async function clearDepositSuspension(userId: string): Promise<void> {
 
 async function evaluateDepositSuspension(
   userId: string,
-  options?: { isNewAttempt?: boolean; justFailed?: boolean }
+  options?: { isNewAttempt?: boolean; justFailed?: boolean; clientTzOffset?: number }
 ): Promise<{
   suspended: boolean;
   suspendedUntil: number | null;
@@ -1720,20 +1741,29 @@ async function evaluateDepositSuspension(
   }
 
   const now = Date.now();
-  const stored = await readStoredDepositSuspension(userId);
+  let stored = await readStoredDepositSuspension(userId);
 
-  if (stored && stored.suspendedUntil > now) {
-    const remainingMs = stored.suspendedUntil - now;
-    return {
-      suspended: true,
-      suspendedUntil: stored.suspendedUntil,
-      remainingMs,
-      failedAttempts: DEPOSIT_SUSPENSION_MAX_ATTEMPTS,
-      message: formatDepositSuspensionMessage(remainingMs)
-    };
+  // If a stored suspension was triggered on a previous day, or if it already expired,
+  // clear it immediately because the suspension and failed attempts reset to 0 every day!
+  if (stored && stored.suspendedUntil > 0) {
+    const isTriggeredToday = isTransactionFromToday(stored.triggeredAt, options?.clientTzOffset);
+    if (!isTriggeredToday || stored.suspendedUntil <= now) {
+      await clearDepositSuspension(userId);
+      stored = null;
+    }
   }
 
   if (!supabaseAdmin) {
+    if (stored && stored.suspendedUntil > now) {
+      const remainingMs = stored.suspendedUntil - now;
+      return {
+        suspended: true,
+        suspendedUntil: stored.suspendedUntil,
+        remainingMs,
+        failedAttempts: DEPOSIT_SUSPENSION_MAX_ATTEMPTS,
+        message: "You're suspended."
+      };
+    }
     return { suspended: false, suspendedUntil: null, remainingMs: 0, failedAttempts: 0, message: null };
   }
 
@@ -1747,79 +1777,81 @@ async function evaluateDepositSuspension(
       .limit(100);
 
     if (error || !depositTxs || depositTxs.length === 0) {
+      if (stored && stored.suspendedUntil > 0) {
+        await clearDepositSuspension(userId);
+      }
       return { suspended: false, suspendedUntil: null, remainingMs: 0, failedAttempts: 0, message: null };
     }
 
-    const depositTxsAsc = [...depositTxs].sort((a: any, b: any) => {
+    // Filter strictly to transactions from TODAY (each day resets to 0; previous days' attempts never carry over)
+    const todayTxs = depositTxs.filter((tx: any) => {
+      const createdMs = new Date(tx.created_at || tx.timestamp || 0).getTime();
+      return isTransactionFromToday(createdMs, options?.clientTzOffset);
+    });
+
+    const todayTxsAsc = [...todayTxs].sort((a: any, b: any) => {
       const ta = new Date(a.created_at || a.timestamp || 0).getTime();
       const tb = new Date(b.created_at || b.timestamp || 0).getTime();
       return ta - tb;
     });
 
-    const watermark = Math.max(stored?.suspendedUntil || 0, stored?.clearedAt || 0);
-
     let streak = 0;
     let lastFailedAt = 0;
-    let virtualSuspendedUntil = 0;
 
-    for (const tx of depositTxsAsc) {
+    for (const tx of todayTxsAsc) {
       const createdMs = new Date(tx.created_at || tx.timestamp || 0).getTime();
       const updatedMs = new Date(tx.updated_at || tx.created_at || tx.timestamp || 0).getTime();
       const txCreated = Number.isFinite(createdMs) ? createdMs : 0;
       const txEnd = Math.max(txCreated, Number.isFinite(updatedMs) ? updatedMs : 0);
-      if (!txEnd || txEnd <= watermark) continue;
-
-      if (virtualSuspendedUntil > 0) {
-        if (txCreated < virtualSuspendedUntil) {
-          continue;
-        } else {
-          // 24h cooldown elapsed before this transaction
-          virtualSuspendedUntil = 0;
-          streak = 0;
-          lastFailedAt = 0;
-        }
-      }
 
       const st = (tx.status || '').toLowerCase();
       if (st === 'completed' || st === 'success' || st === 'successful') {
         streak = 0;
         lastFailedAt = 0;
-        virtualSuspendedUntil = 0;
       } else if (st === 'rejected' || st === 'failed' || st === 'cancelled' || st === 'canceled') {
         streak += 1;
         lastFailedAt = txEnd;
-        if (streak >= DEPOSIT_SUSPENSION_MAX_ATTEMPTS) {
-          virtualSuspendedUntil = lastFailedAt + DEPOSIT_SUSPENSION_DURATION_MS;
-        }
       } else if (st === 'pending') {
         if (options?.isNewAttempt || (now - txCreated >= STALE_PENDING_DEPOSIT_MS)) {
           streak += 1;
           lastFailedAt = Math.max(txEnd, txCreated);
-          if (streak >= DEPOSIT_SUSPENSION_MAX_ATTEMPTS) {
-            const triggerAnchor =
-              options?.isNewAttempt && (now - lastFailedAt < STALE_PENDING_DEPOSIT_MS)
-                ? now
-                : lastFailedAt;
-            virtualSuspendedUntil = triggerAnchor + DEPOSIT_SUSPENSION_DURATION_MS;
-          }
         }
       }
     }
 
-    if (virtualSuspendedUntil > now) {
-      const triggeredAt = virtualSuspendedUntil - DEPOSIT_SUSPENSION_DURATION_MS;
-      await persistDepositSuspension(userId, {
-        suspendedUntil: virtualSuspendedUntil,
-        triggeredAt
-      });
-      const remainingMs = virtualSuspendedUntil - now;
-      return {
-        suspended: true,
-        suspendedUntil: virtualSuspendedUntil,
-        remainingMs,
-        failedAttempts: streak,
-        message: formatDepositSuspensionMessage(remainingMs)
-      };
+    // If options.justFailed is requested but the DB record is still writing
+    if (options?.justFailed && streak === 0 && todayTxsAsc.length === 0) {
+      streak = 1;
+      lastFailedAt = now;
+    }
+
+    // Only suspend if the user reached 4 unsuccessful deposits on the current day
+    if (streak >= DEPOSIT_SUSPENSION_MAX_ATTEMPTS) {
+      const suspendedUntil = Math.max(
+        stored?.suspendedUntil || 0,
+        (lastFailedAt || now) + DEPOSIT_SUSPENSION_DURATION_MS
+      );
+      if (suspendedUntil > now) {
+        const triggeredAt = lastFailedAt || now;
+        await persistDepositSuspension(userId, {
+          suspendedUntil,
+          triggeredAt
+        });
+        const remainingMs = suspendedUntil - now;
+        return {
+          suspended: true,
+          suspendedUntil,
+          remainingMs,
+          failedAttempts: streak,
+          message: "You're suspended."
+        };
+      }
+    }
+
+    // If the user has fewer than 4 attempts today (e.g. 2 attempts today, or attempts were from yesterday),
+    // they are NOT suspended! Clear any previous suspension.
+    if (stored && stored.suspendedUntil > 0) {
+      await clearDepositSuspension(userId);
     }
 
     return {
@@ -1844,7 +1876,8 @@ router.get(['/deposit/status', '/api/deposit/status', '/deposit/status/:userId',
     return res.status(403).json({ success: false, error: 'Forbidden' });
   }
   const targetUserId = requestedId || authUser.id;
-  const status = await evaluateDepositSuspension(targetUserId);
+  const clientTzOffset = req.query.tzOffset ? Number(req.query.tzOffset) : undefined;
+  const status = await evaluateDepositSuspension(targetUserId, { clientTzOffset });
   return res.json({
     success: true,
     ...status
@@ -1868,7 +1901,8 @@ router.post(['/payhero/stk-push', '/payhero/stk-push/', '/api/payhero/stk-push',
 
   try {
     // 0. Block suspended users BEFORE touching DB inserts or PayHero gateway
-    const suspension = await evaluateDepositSuspension(userId, { isNewAttempt: true });
+    const clientTzOffset = req.body?.tzOffset ? Number(req.body.tzOffset) : undefined;
+    const suspension = await evaluateDepositSuspension(userId, { isNewAttempt: true, clientTzOffset });
     if (suspension.suspended) {
       console.warn(`[PayHero] Blocked deposit for suspended user ${userId}: ${suspension.message}`);
       return res.status(403).json({
@@ -2854,18 +2888,22 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
             const pStatus = (pData.status || '').toString().toUpperCase();
             const pMsg = (pData.message || pData.ResultDesc || '').toString().toLowerCase();
 
-            const pSuccess = pData.success === true && (pStatus === 'SUCCESS' || pStatus === 'COMPLETED');
-            const pFailed = pData.success === false ||
+            const isExplicitPending = pStatus === 'PENDING' || pStatus === 'QUEUED' || pStatus === 'PROCESSING' || pStatus === 'WAITING' || pStatus === 'IN_PROGRESS';
+
+            const pSuccess = (pData.success === true || pStatus === 'SUCCESS' || pStatus === 'COMPLETED') && !isExplicitPending;
+            const pFailed = !isExplicitPending && (
               pStatus === 'FAILED' ||
               pStatus === 'CANCELLED' ||
               pStatus === 'REJECTED' ||
-              (pData.ResultCode !== undefined && pData.ResultCode !== 0) ||
-              pMsg.includes('cancel') ||
-              pMsg.includes('failed') ||
-              pMsg.includes('reject');
+              (pData.ResultCode !== undefined && pData.ResultCode !== 0 && pData.ResultCode !== '0') ||
+              pMsg.includes('cancelled') ||
+              pMsg.includes('canceled') ||
+              pMsg.includes('declined') ||
+              pMsg.includes('rejected')
+            );
 
             if (pSuccess && tx.status !== 'completed' && tx.status !== 'successful') {
-              console.log(`[PayHero Verify] Real-time SUCCESS detected for ${tx.id}! Crediting...`);
+              console.log(`[PayHero Verify] Transaction ${tx.id} successfully completed. Crediting balance...`);
               const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
               const kesReceived = Number(pData.amount || 0);
               const usdToCredit = kesReceived > 0 ? (kesReceived / usdKesRate) : Number(tx.amount);
@@ -2900,7 +2938,7 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
                 amount: usdToCredit
               });
             } else if (pFailed && tx.status !== 'completed') {
-              console.log(`[PayHero Verify] Real-time FAILURE/CANCELLATION detected for ${tx.id}:`, pData.message || pStatus);
+              console.log(`[PayHero Verify] Transaction ${tx.id} resolved with status: ${pStatus || 'cancelled'}`);
               await supabaseAdmin.from('transactions').update({ status: 'rejected' }).eq('id', tx.id);
               const susp = await evaluateDepositSuspension(tx.user_id, { justFailed: true });
               return res.json({
@@ -3455,7 +3493,8 @@ router.post('/account/transactions/deposit', async (req, res) => {
   if (!authUser) return;
   if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
 
-  const suspension = await evaluateDepositSuspension(authUser.id, { isNewAttempt: true });
+  const clientTzOffset = req.body?.tzOffset ? Number(req.body.tzOffset) : undefined;
+  const suspension = await evaluateDepositSuspension(authUser.id, { isNewAttempt: true, clientTzOffset });
   if (suspension.suspended) {
     return res.status(403).json({
       success: false,

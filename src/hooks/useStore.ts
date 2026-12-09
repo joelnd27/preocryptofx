@@ -975,7 +975,10 @@ export function useStore() {
   const checkDepositSuspension = useCallback(async (): Promise<DepositSuspensionStatus | null> => {
     if (!user?.id) return null;
     try {
-      const response = await axios.get(`/api/deposit/status/${user.id}`);
+      const tzOffset = new Date().getTimezoneOffset();
+      const response = await axios.get(`/api/deposit/status/${user.id}`, {
+        params: { tzOffset }
+      });
       const data = response.data;
       if (data && data.success) {
         const until = data.suspended && data.suspendedUntil ? Number(data.suspendedUntil) : null;
@@ -1018,10 +1021,12 @@ export function useStore() {
     }
 
     try {
+      const tzOffset = new Date().getTimezoneOffset();
       const response = await axios.post('/api/payhero/stk-push', {
         amount: amountUsd,
         phone: phone || user.phone,
         customer_name: user.username || user.email || 'Trader',
+        tzOffset,
       });
 
       if (response.data?.success) {

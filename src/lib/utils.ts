@@ -50,8 +50,8 @@ export function formatRemainingSuspensionDuration(remainingMs: number): string {
   return `${secs} ${secs === 1 ? 'second' : 'seconds'}`;
 }
 
-export function formatDepositSuspensionMessage(remainingMs: number): string {
-  return `You're suspended. Try again after ${formatRemainingSuspensionDuration(remainingMs)}.`;
+export function formatDepositSuspensionMessage(_remainingMs?: number): string {
+  return "You're suspended.";
 }
 
 export function formatCountdownClock(remainingMs: number): string {
