@@ -345,7 +345,7 @@ export function useStore() {
 
   useEffect(() => {
     if (!user?.id) return;
-    const intervalMs = hasActiveBot || hasOpenTrades ? 2500 : 60000;
+    const intervalMs = hasActiveBot || hasOpenTrades ? 2500 : 30000;
 
     const tick = () => {
       if (document.visibilityState === 'visible') {
@@ -1318,6 +1318,53 @@ export function useStore() {
     }
   };
 
+  const getGlobalNotifications = useCallback(async () => {
+    if (user?.role !== 'admin') return [];
+    try {
+      const response = await axios.get('/api/admin/notifications/broadcast');
+      if (response.data?.success && Array.isArray(response.data.notifications)) {
+        return response.data.notifications;
+      }
+    } catch {
+      // Handled gracefully
+    }
+    return [];
+  }, [user?.role]);
+
+  const broadcastNotification = async (payload: {
+    title: string;
+    message: string;
+    type: 'info' | 'warning' | 'success' | 'alert';
+  }) => {
+    if (user?.role !== 'admin') {
+      throw new Error('Unauthorized');
+    }
+    try {
+      const response = await axios.post('/api/admin/notifications/broadcast', payload);
+      if (response.data?.success) {
+        await refreshData();
+        return response.data.notifications || [];
+      }
+      throw new Error(response.data?.error || 'Failed to send notification');
+    } catch (err: any) {
+      throw new Error(err?.response?.data?.error || err?.message || 'Failed to send notification');
+    }
+  };
+
+  const deleteGlobalNotification = async (id: string) => {
+    if (user?.role !== 'admin') return [];
+    try {
+      const response = await axios.delete(`/api/admin/notifications/broadcast/${encodeURIComponent(id)}`);
+      if (response.data?.success) {
+        await refreshData();
+        return response.data.notifications || [];
+      }
+    } catch {
+      // Handled gracefully
+    }
+    return null;
+  };
+
   // PWA install management
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [isInstalling, setIsInstalling] = useState(false);
@@ -1439,6 +1486,9 @@ export function useStore() {
     updateUserVerificationStatus,
     getAllTransactions,
     updateTransactionStatus,
+    getGlobalNotifications,
+    broadcastNotification,
+    deleteGlobalNotification,
     copyTraders,
     addCopyTrader,
     updateCopyTrader,

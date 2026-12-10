@@ -16,15 +16,20 @@ import {
   CheckCircle2,
   XCircle,
   Clock,
-  ArrowLeft
+  ArrowLeft,
+  Bell,
+  Send,
+  Trash2,
+  AlertTriangle,
+  Info
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { formatCurrency, cn } from '../lib/utils';
 
-type AdminTab = 'users' | 'deposits' | 'copy-traders';
+type AdminTab = 'users' | 'deposits' | 'copy-traders' | 'notifications';
 
 export default function AdminPanel() {
-  const { user, getAllUsers, getGlobalStats, updateUserBalance, updateUserRole, updateUserVerificationStatus, getAllTransactions, updateTransactionStatus, checkPaymentStatus, copyTraders, updateCopyTrader, deleteCopyTrader, globalWizardPassword, globalWizard2Password, updateGlobalWizardPasswords } = useStore();
+  const { user, getAllUsers, getGlobalStats, updateUserBalance, updateUserRole, updateUserVerificationStatus, getAllTransactions, updateTransactionStatus, checkPaymentStatus, copyTraders, updateCopyTrader, deleteCopyTrader, globalWizardPassword, globalWizard2Password, updateGlobalWizardPasswords, getGlobalNotifications, broadcastNotification, deleteGlobalNotification } = useStore();
   const [users, setUsers] = useState<any[]>([]);
   const [referralCounts, setReferralCounts] = useState<Record<string, number>>({});
   const [transactions, setTransactions] = useState<any[]>([]);
@@ -36,6 +41,12 @@ export default function AdminPanel() {
   const [editValue2, setEditValue2] = useState('');
   const [editType, setEditType] = useState<'REAL' | 'DEMO'>('REAL');
   const [loading, setLoading] = useState(true);
+  const [broadcasts, setBroadcasts] = useState<any[]>([]);
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifMessage, setNotifMessage] = useState('');
+  const [notifType, setNotifType] = useState<'info' | 'warning' | 'success' | 'alert'>('info');
+  const [sendingBroadcast, setSendingBroadcast] = useState(false);
+  const [broadcastFeedback, setBroadcastFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     const isAdmin = user?.role === 'admin';
@@ -69,10 +80,11 @@ export default function AdminPanel() {
   const loadData = async (searchQuery?: string) => {
     setLoading(true);
     try {
-      const [allUsers, globalStats, allTrans] = await Promise.all([
+      const [allUsers, globalStats, allTrans, globalNotifs] = await Promise.all([
         getAllUsers(searchQuery),
         getGlobalStats(),
-        getAllTransactions(searchQuery)
+        getAllTransactions(searchQuery),
+        getGlobalNotifications()
       ]);
 
       const counts: Record<string, number> = {};
@@ -100,10 +112,42 @@ export default function AdminPanel() {
       setUsers(enrichedUsers);
       setStats(globalStats);
       setTransactions(allTrans || []);
+      setBroadcasts(Array.isArray(globalNotifs) ? globalNotifs : []);
     } catch {
       // Errors handled silently to avoid exposing internal details
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSendBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const title = notifTitle.trim();
+    const message = notifMessage.trim();
+    if (!title || !message) {
+      setBroadcastFeedback({ type: 'error', text: 'Please enter both a title and a message.' });
+      return;
+    }
+    setSendingBroadcast(true);
+    setBroadcastFeedback(null);
+    try {
+      const updated = await broadcastNotification({ title, message, type: notifType });
+      setBroadcasts(Array.isArray(updated) ? updated : []);
+      setNotifTitle('');
+      setNotifMessage('');
+      setNotifType('info');
+      setBroadcastFeedback({ type: 'success', text: 'Notification sent to all users.' });
+    } catch (err: any) {
+      setBroadcastFeedback({ type: 'error', text: err?.message || 'Failed to send notification.' });
+    } finally {
+      setSendingBroadcast(false);
+    }
+  };
+
+  const handleDeleteBroadcast = async (id: string) => {
+    const updated = await deleteGlobalNotification(id);
+    if (Array.isArray(updated)) {
+      setBroadcasts(updated);
     }
   };
 
@@ -317,11 +361,12 @@ export default function AdminPanel() {
       <div className="bg-white dark:bg-[#161a1e] border border-slate-200 dark:border-slate-800 rounded-3xl shadow-sm overflow-hidden">
         {/* Tabs & Search */}
         <div className="p-6 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-          <div className="flex p-1 bg-slate-100 dark:bg-slate-800 rounded-xl w-fit">
+          <div className="flex flex-wrap p-1 bg-slate-100 dark:bg-slate-800 rounded-xl w-fit gap-1">
             {[
               { id: 'users', label: 'Users', icon: Users },
               { id: 'deposits', label: 'Transactions', icon: RefreshCw },
-              { id: 'copy-traders', label: 'Copy Traders', icon: TrendingUp }
+              { id: 'copy-traders', label: 'Copy Traders', icon: TrendingUp },
+              { id: 'notifications', label: 'Notifications', icon: Bell }
             ].map((tab) => (
               <button
                 key={tab.id}
@@ -641,6 +686,139 @@ export default function AdminPanel() {
                   ))}
                 </tbody>
               </table>
+            ) : activeTab === 'notifications' ? (
+              <div className="p-6 space-y-8">
+                <form onSubmit={handleSendBroadcast} className="bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                      <Bell size={20} />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">Broadcast Notification to All Users</h3>
+                      <p className="text-[11px] text-slate-500">Every registered user will see this message on their notification bell icon and in Profile notifications.</p>
+                    </div>
+                  </div>
+
+                  {broadcastFeedback && (
+                    <div
+                      className={cn(
+                        "px-4 py-3 rounded-xl text-xs font-bold border",
+                        broadcastFeedback.type === 'success'
+                          ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-600 dark:text-emerald-400"
+                          : "bg-red-500/10 border-red-500/20 text-red-600 dark:text-red-400"
+                      )}
+                    >
+                      {broadcastFeedback.text}
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="sm:col-span-2 space-y-1.5">
+                      <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Notification Title</label>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={notifTitle}
+                        onChange={(e) => setNotifTitle(e.target.value)}
+                        placeholder="e.g. Scheduled Maintenance Notice"
+                        className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2.5 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Type</label>
+                      <select
+                        value={notifType}
+                        onChange={(e) => setNotifType(e.target.value as any)}
+                        className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2.5 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-primary"
+                      >
+                        <option value="info">Info</option>
+                        <option value="warning">Warning</option>
+                        <option value="success">Success</option>
+                        <option value="alert">Alert</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Message</label>
+                    <textarea
+                      rows={3}
+                      maxLength={1000}
+                      value={notifMessage}
+                      onChange={(e) => setNotifMessage(e.target.value)}
+                      placeholder="Write the message all users will receive..."
+                      className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-3 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-primary resize-y"
+                    />
+                  </div>
+
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={sendingBroadcast || !notifTitle.trim() || !notifMessage.trim()}
+                      className="px-5 py-2.5 bg-primary text-white font-bold text-xs rounded-xl hover:opacity-90 transition-all flex items-center gap-2 disabled:opacity-50"
+                    >
+                      <Send size={14} />
+                      {sendingBroadcast ? 'Sending...' : 'Send to All Users'}
+                    </button>
+                  </div>
+                </form>
+
+                <div className="space-y-3">
+                  <h4 className="text-xs font-bold uppercase tracking-widest text-slate-500">
+                    Active Broadcasts ({broadcasts.length})
+                  </h4>
+                  {broadcasts.length === 0 ? (
+                    <div className="py-10 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-slate-400 text-xs font-medium">
+                      No global notifications sent yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {broadcasts.map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-start justify-between gap-4 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/40"
+                        >
+                          <div className="flex items-start gap-3 min-w-0">
+                            <div
+                              className={cn(
+                                "w-9 h-9 rounded-xl flex items-center justify-center shrink-0",
+                                item.type === 'warning' || item.type === 'alert'
+                                  ? "bg-amber-500/15 text-amber-500"
+                                  : item.type === 'success'
+                                  ? "bg-emerald-500/15 text-emerald-500"
+                                  : "bg-blue-500/15 text-blue-500"
+                              )}
+                            >
+                              {item.type === 'warning' || item.type === 'alert' ? (
+                                <AlertTriangle size={17} />
+                              ) : item.type === 'success' ? (
+                                <CheckCircle2 size={17} />
+                              ) : (
+                                <Info size={17} />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-xs font-bold text-slate-900 dark:text-white">{item.title}</p>
+                              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 break-words">{item.message}</p>
+                              <p className="text-[10px] text-slate-400 mt-1.5">
+                                Sent {new Date(item.createdAt).toLocaleString()}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteBroadcast(item.id)}
+                            title="Delete broadcast"
+                            className="p-2 text-red-500 bg-red-500/10 hover:bg-red-500 hover:text-white rounded-xl transition-all shrink-0"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
             ) : (
               <table 
                 key="copy-traders-table"

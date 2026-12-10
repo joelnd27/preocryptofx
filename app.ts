@@ -3345,13 +3345,57 @@ const SERVER_DEFAULT_COPY_TRADERS = [
   { id: 't10', name: 'Stable Earner', avatar: '📈', winRate: 97.2, totalProfit: 2100.55, followers: 750, minInvestment: 100, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 0.4), password: process.env.COPY_TRADER_PASS_T10 || 'stable', description: 'Consistent returns using market neutral strategies.' },
 ];
 
+async function getGlobalNotifications(): Promise<any[]> {
+  if (!supabaseAdmin) return [];
+  try {
+    const { data } = await supabaseAdmin
+      .from('platform_settings')
+      .select('config')
+      .eq('id', 'global')
+      .maybeSingle();
+    const list = data?.config?.global_notifications;
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
+function mergeUserNotifications(rawBotStats: Record<string, any> = {}, globalList: any[] = []) {
+  const direct = Array.isArray(rawBotStats.notifications) ? rawBotStats.notifications : [];
+  const readGlobalIds = new Set<string>(
+    Array.isArray(rawBotStats.read_global_notifications) ? rawBotStats.read_global_notifications : []
+  );
+
+  const byId = new Map<string, any>();
+  for (const n of direct) {
+    if (n && n.id) byId.set(String(n.id), n);
+  }
+  for (const gn of globalList) {
+    if (gn && gn.id) {
+      const id = String(gn.id);
+      if (!byId.has(id)) {
+        byId.set(id, {
+          id,
+          title: gn.title,
+          message: gn.message,
+          type: gn.type || 'info',
+          read: readGlobalIds.has(id),
+          createdAt: Number(gn.createdAt || Date.now())
+        });
+      }
+    }
+  }
+
+  return Array.from(byId.values()).sort((a: any, b: any) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+}
+
 async function buildClientUserState(userId: string, authUser?: { id?: string; email?: string; user_metadata?: any } | null) {
   if (!supabaseAdmin) {
     console.error('[Auth-State] supabaseAdmin is not configured.');
     return null;
   }
 
-  const [userRes, tradesRes, botSettingsRes, transRes] = await Promise.all([
+  const [userRes, tradesRes, botSettingsRes, transRes, globalSettingsRes] = await Promise.all([
     supabaseAdmin.from('users').select('*').eq('id', userId).maybeSingle(),
     supabaseAdmin
       .from('trades')
@@ -3370,7 +3414,12 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
       .select('*')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
-      .limit(200)
+      .limit(200),
+    supabaseAdmin
+      .from('platform_settings')
+      .select('config')
+      .eq('id', 'global')
+      .maybeSingle()
   ]);
 
   let userData = userRes.data;
@@ -3510,13 +3559,15 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     : null;
 
   const activeAccount = userData.active_account || 'DEMO';
-  const userNotifications = Array.isArray(rawBotStats.notifications)
-    ? [...rawBotStats.notifications].sort((a: any, b: any) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+  const globalNotifications = Array.isArray(globalSettingsRes?.data?.config?.global_notifications)
+    ? globalSettingsRes.data.config.global_notifications
     : [];
+  const userNotifications = mergeUserNotifications(rawBotStats, globalNotifications);
   const botStatsSafe = { ...rawBotStats };
   delete botStatsSafe.deposit_suspension;
   delete botStatsSafe.session_start_profits;
   delete botStatsSafe.notifications;
+  delete botStatsSafe.read_global_notifications;
   delete botStatsSafe.remediated_payhero_breach_v1;
 
   const formattedUser = {
@@ -4957,9 +5008,16 @@ router.post('/admin/settings/bot-keys', async (req, res) => {
   if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured' });
 
   const { wizard1Password, wizard2Password } = req.body || {};
+  const { data: existingRow } = await supabaseAdmin
+    .from('platform_settings')
+    .select('config')
+    .eq('id', 'global')
+    .maybeSingle();
+
   const { error } = await supabaseAdmin.from('platform_settings').upsert({
     id: 'global',
     config: {
+      ...(existingRow?.config || {}),
       wizard1_password: String(wizard1Password || ''),
       wizard2_password: String(wizard2Password || '')
     },
@@ -5075,11 +5133,14 @@ router.post('/notifications/read', async (req, res) => {
   if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
 
   const { notificationId } = req.body || {};
-  const { data: existing } = await supabaseAdmin
-    .from('bot_settings')
-    .select('bot_stats')
-    .eq('user_id', authUser.id)
-    .maybeSingle();
+  const [{ data: existing }, globalList] = await Promise.all([
+    supabaseAdmin
+      .from('bot_settings')
+      .select('bot_stats')
+      .eq('user_id', authUser.id)
+      .maybeSingle(),
+    getGlobalNotifications()
+  ]);
 
   const currentStats = existing?.bot_stats || {};
   const list: any[] = Array.isArray(currentStats.notifications) ? currentStats.notifications : [];
@@ -5087,17 +5148,39 @@ router.post('/notifications/read', async (req, res) => {
     !notificationId || n.id === notificationId ? { ...n, read: true } : n
   );
 
+  const existingReadGlobals: string[] = Array.isArray(currentStats.read_global_notifications)
+    ? currentStats.read_global_notifications
+    : [];
+  const nextReadGlobalSet = new Set<string>(existingReadGlobals);
+  if (!notificationId) {
+    for (const gn of globalList) {
+      if (gn?.id) nextReadGlobalSet.add(String(gn.id));
+    }
+  } else {
+    if (globalList.some((gn: any) => gn?.id === notificationId)) {
+      nextReadGlobalSet.add(String(notificationId));
+    }
+  }
+  const activeGlobalIds = new Set(globalList.map((g: any) => String(g?.id || '')));
+  const nextReadGlobals = Array.from(nextReadGlobalSet).filter((id) => activeGlobalIds.has(id));
+
+  const nextStats = {
+    ...currentStats,
+    notifications: nextList,
+    read_global_notifications: nextReadGlobals
+  };
+
   await supabaseAdmin.from('bot_settings').upsert({
     user_id: authUser.id,
     bot_type: 'multi',
-    bot_stats: {
-      ...currentStats,
-      notifications: nextList
-    },
+    bot_stats: nextStats,
     updated_at: new Date().toISOString()
   }, { onConflict: 'user_id' });
 
-  return res.json({ success: true, notifications: nextList });
+  return res.json({
+    success: true,
+    notifications: mergeUserNotifications(nextStats, globalList)
+  });
 });
 
 router.post('/admin/notifications/send', async (req, res) => {
@@ -5109,6 +5192,114 @@ router.post('/admin/notifications/send', async (req, res) => {
   }
   await addUserNotification(userId, { title, message, type });
   return res.json({ success: true });
+});
+
+router.get('/admin/notifications/broadcast', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const notifications = await getGlobalNotifications();
+  return res.json({
+    success: true,
+    notifications: [...notifications].sort((a: any, b: any) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+  });
+});
+
+router.post('/admin/notifications/broadcast', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const rawTitle = String(req.body?.title || '').trim();
+  const rawMessage = String(req.body?.message || '').trim();
+  const rawType = String(req.body?.type || 'info').trim().toLowerCase();
+
+  if (!rawTitle || !rawMessage) {
+    return res.status(400).json({ error: 'Both a title and message are required.' });
+  }
+  if (rawTitle.length > 120) {
+    return res.status(400).json({ error: 'Title must be 120 characters or fewer.' });
+  }
+  if (rawMessage.length > 1000) {
+    return res.status(400).json({ error: 'Message must be 1000 characters or fewer.' });
+  }
+
+  const allowedTypes = ['info', 'warning', 'success', 'alert'] as const;
+  const safeType = allowedTypes.includes(rawType as any) ? (rawType as typeof allowedTypes[number]) : 'info';
+
+  const { data: existingRow } = await supabaseAdmin
+    .from('platform_settings')
+    .select('config')
+    .eq('id', 'global')
+    .maybeSingle();
+
+  const currentConfig = existingRow?.config || {};
+  const existingBroadcasts: any[] = Array.isArray(currentConfig.global_notifications)
+    ? currentConfig.global_notifications
+    : [];
+
+  const newEntry = {
+    id: `global-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: rawTitle,
+    message: rawMessage,
+    type: safeType,
+    createdAt: Date.now()
+  };
+
+  const nextBroadcasts = [newEntry, ...existingBroadcasts].slice(0, 30);
+
+  const { error } = await supabaseAdmin.from('platform_settings').upsert({
+    id: 'global',
+    config: {
+      ...currentConfig,
+      global_notifications: nextBroadcasts
+    },
+    updated_at: new Date().toISOString()
+  });
+
+  if (error) {
+    console.error('[Admin Broadcast] Save error:', error.message);
+    return res.status(500).json({ error: 'Failed to broadcast notification.' });
+  }
+
+  return res.json({ success: true, notification: newEntry, notifications: nextBroadcasts });
+});
+
+router.delete('/admin/notifications/broadcast/:id', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const targetId = String(req.params.id || '').trim();
+  if (!targetId) return res.status(400).json({ error: 'Missing notification ID' });
+
+  const { data: existingRow } = await supabaseAdmin
+    .from('platform_settings')
+    .select('config')
+    .eq('id', 'global')
+    .maybeSingle();
+
+  const currentConfig = existingRow?.config || {};
+  const existingBroadcasts: any[] = Array.isArray(currentConfig.global_notifications)
+    ? currentConfig.global_notifications
+    : [];
+  const nextBroadcasts = existingBroadcasts.filter((n: any) => String(n?.id) !== targetId);
+
+  const { error } = await supabaseAdmin.from('platform_settings').upsert({
+    id: 'global',
+    config: {
+      ...currentConfig,
+      global_notifications: nextBroadcasts
+    },
+    updated_at: new Date().toISOString()
+  });
+
+  if (error) {
+    return res.status(500).json({ error: 'Failed to delete broadcast notification.' });
+  }
+
+  return res.json({ success: true, notifications: nextBroadcasts });
 });
 
 router.get('/health', (_req, res) => {
