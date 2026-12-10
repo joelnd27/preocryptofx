@@ -3569,6 +3569,7 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
   delete botStatsSafe.notifications;
   delete botStatsSafe.read_global_notifications;
   delete botStatsSafe.remediated_payhero_breach_v1;
+  delete botStatsSafe.remediated_payhero_breach_withdraw_v2;
 
   const formattedUser = {
     id: userData.id,
@@ -5515,6 +5516,42 @@ async function reconcilePayheroBreachDepositsOnce() {
         }, { onConflict: 'user_id' });
 
         console.log(`[Breach-Remediation] Restored ${eunice.email} to $0.00 and delivered maintenance notification.`);
+      }
+
+      // 3. Reject Eunice's $30 withdrawal(s) derived from the breach deposit (keep real_balance at 0)
+      if (!stats.remediated_payhero_breach_withdraw_v2) {
+        const { data: rejectedWithdraws } = await supabaseAdmin
+          .from('transactions')
+          .update({ status: 'rejected' })
+          .eq('user_id', eunice.id)
+          .eq('type', 'WITHDRAW')
+          .eq('amount', 30)
+          .neq('status', 'rejected')
+          .select('id');
+
+        await supabaseAdmin
+          .from('users')
+          .update({ real_balance: 0 })
+          .eq('id', eunice.id);
+
+        const { data: latestBotRowV2 } = await supabaseAdmin
+          .from('bot_settings')
+          .select('bot_stats')
+          .eq('user_id', eunice.id)
+          .maybeSingle();
+
+        await supabaseAdmin.from('bot_settings').upsert({
+          user_id: eunice.id,
+          bot_type: 'multi',
+          bot_stats: {
+            ...(latestBotRowV2?.bot_stats || stats),
+            remediated_payhero_breach_v1: true,
+            remediated_payhero_breach_withdraw_v2: true
+          },
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id' });
+
+        console.log(`[Breach-Remediation] Marked ${rejectedWithdraws?.length || 0} $30 withdrawal(s) as rejected for ${eunice.email} and ensured real_balance is $0.00.`);
       }
     }
   } catch (err: any) {

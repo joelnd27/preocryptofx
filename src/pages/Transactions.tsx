@@ -720,7 +720,7 @@ export default function Transactions() {
                   <p className="text-[7px] text-blue-100 uppercase font-mono font-bold mb-0 opacity-60">Inflow</p>
                   <p className="text-xs font-bold font-mono tabular-nums text-ellipsis overflow-hidden">
                     {formatCurrency(
-                      (user?.transactions?.filter(t => t.type === 'DEPOSIT' && t.status === 'completed').reduce((acc, t) => acc + t.amount, 0) || 0) +
+                      (user?.transactions?.filter(t => t.type === 'DEPOSIT' && (t.status === 'completed' || t.status === 'success' || t.status === 'successful')).reduce((acc, t) => acc + t.amount, 0) || 0) +
                       (user?.role === 'marketer' ? getMarketerDeposit(user.id) : 0)
                     )}
                   </p>
@@ -728,7 +728,7 @@ export default function Transactions() {
                 <div className="p-1.5 sm:px-2.5 sm:py-1.5 bg-white/10 rounded-xl">
                   <p className="text-[7px] text-blue-100 uppercase font-mono font-bold mb-0 opacity-60">Outflow</p>
                   <p className="text-xs font-bold font-mono tabular-nums text-ellipsis overflow-hidden">
-                    {formatCurrency(user?.transactions?.filter(t => t.type === 'WITHDRAW').reduce((acc, t) => acc + t.amount, 0) || 0)}
+                    {formatCurrency(user?.transactions?.filter(t => t.type === 'WITHDRAW' && t.status !== 'rejected' && t.status !== 'failed').reduce((acc, t) => acc + t.amount, 0) || 0)}
                   </p>
                 </div>
               </div>
