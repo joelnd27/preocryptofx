@@ -81,6 +81,8 @@ export function useStore() {
   const serverTimeSynced = useRef<boolean>(false);
   const hasAppliedServerPrefs = useRef<boolean>(false);
   const botSessionStartProfits = useRef<Record<string, number>>({});
+  const lastNotifReadAtRef = useRef<number>(0);
+  const readNotifGuardRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     userRef.current = user;
@@ -185,7 +187,7 @@ export function useStore() {
   }, [timeframe]);
 
   // Apply server-stored chart preferences once upon authenticated load
-  const applyUserFromServer = useCallback((serverUser: any, applyPrefs = false) => {
+  const applyUserFromServer = useCallback((serverUser: any, applyPrefs = false, requestStartedAt?: number) => {
     if (!serverUser) {
       setUser(null);
       return;
@@ -197,7 +199,30 @@ export function useStore() {
       if (preferences.chartType) setChartType(preferences.chartType as ChartType);
       if (preferences.timeframe) setTimeframe(preferences.timeframe as Timeframe);
     }
-    setUser(cleanUser as User);
+
+    const nowServerMs = Date.now() + serverTimeOffset.current;
+    const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+    const rawNotifs: any[] = (Array.isArray(cleanUser.notifications) ? cleanUser.notifications : []).filter(
+      (n: any) => {
+        const ts = Number(n?.createdAt || 0);
+        return ts > 0 && nowServerMs - ts <= threeDaysMs;
+      }
+    );
+    const isStalePoll = typeof requestStartedAt === 'number' && requestStartedAt < lastNotifReadAtRef.current;
+    const mergedNotifs = rawNotifs.map((n: any) => {
+      if (n?.id && (isStalePoll || readNotifGuardRef.current.has(String(n.id)))) {
+        if (n.read && !isStalePoll) {
+          readNotifGuardRef.current.delete(String(n.id));
+        }
+        return readNotifGuardRef.current.has(String(n.id)) ? { ...n, read: true } : n;
+      }
+      return n;
+    });
+
+    setUser({
+      ...cleanUser,
+      notifications: mergedNotifs,
+    } as User);
   }, []);
 
   // Sync chart preferences back to server for authenticated users
@@ -316,10 +341,11 @@ export function useStore() {
   const refreshData = useCallback(async () => {
     if (syncInFlight.current) return;
     syncInFlight.current = true;
+    const requestStartedAt = Date.now();
     try {
       const res = await axios.get('/api/account/state');
       if (res.data?.user) {
-        applyUserFromServer(res.data.user, false);
+        applyUserFromServer(res.data.user, false, requestStartedAt);
         if (res.data.justAutoVerified) {
           window.dispatchEvent(new CustomEvent('verification-success'));
         }
@@ -345,7 +371,7 @@ export function useStore() {
 
   useEffect(() => {
     if (!user?.id) return;
-    const intervalMs = hasActiveBot || hasOpenTrades ? 2500 : 30000;
+    const intervalMs = hasActiveBot || hasOpenTrades ? 2500 : 10000;
 
     const tick = () => {
       if (document.visibilityState === 'visible') {
@@ -359,10 +385,15 @@ export function useStore() {
         refreshData();
       }
     };
+    const onFocus = () => {
+      refreshData();
+    };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
     return () => {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
     };
   }, [user?.id, hasActiveBot, hasOpenTrades, refreshData]);
 
@@ -509,6 +540,8 @@ export function useStore() {
 
   const logout = async () => {
     hasAppliedServerPrefs.current = false;
+    readNotifGuardRef.current.clear();
+    lastNotifReadAtRef.current = 0;
     setGlobalWizardPassword('');
     setGlobalWizard2Password('');
     setUser(null);
@@ -592,6 +625,15 @@ export function useStore() {
 
   const markNotificationsRead = useCallback(async (notificationId?: string) => {
     if (!user?.id) return;
+    lastNotifReadAtRef.current = Date.now();
+    if (notificationId) {
+      readNotifGuardRef.current.add(String(notificationId));
+    } else {
+      (userRef.current?.notifications || []).forEach((n) => {
+        if (n?.id) readNotifGuardRef.current.add(String(n.id));
+      });
+    }
+
     setUser((prev) =>
       prev
         ? {
@@ -605,10 +647,16 @@ export function useStore() {
     try {
       const res = await axios.post('/api/notifications/read', { notificationId });
       if (res.data?.success && Array.isArray(res.data.notifications)) {
-        setUser((prev) => (prev ? { ...prev, notifications: res.data.notifications } : null));
+        const serverNotifs = res.data.notifications.map((n: any) =>
+          n?.id && readNotifGuardRef.current.has(String(n.id)) ? { ...n, read: true } : n
+        );
+        setUser((prev) => (prev ? { ...prev, notifications: serverNotifs } : null));
       }
     } catch {
-      // Non-fatal
+      // Retry once after short delay to ensure persistence across devices
+      setTimeout(() => {
+        axios.post('/api/notifications/read', { notificationId }).catch(() => {});
+      }, 1500);
     }
   }, [user?.id]);
 

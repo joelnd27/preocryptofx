@@ -35,7 +35,7 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
   const notificationsRef = useRef<HTMLDivElement>(null);
-  const { user, logout, switchAccount, isDarkMode, setIsDarkMode, markNotificationsRead } = useStore();
+  const { user, logout, switchAccount, isDarkMode, setIsDarkMode, markNotificationsRead, refreshData } = useStore();
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -252,7 +252,13 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
               <button
                 type="button"
                 aria-label="Notifications"
-                onClick={() => setIsNotificationsOpen((prev) => !prev)}
+                onClick={() => {
+                  setIsNotificationsOpen((prev) => {
+                    const next = !prev;
+                    if (next) refreshData();
+                    return next;
+                  });
+                }}
                 className={cn(
                   "relative w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center border transition-colors shrink-0",
                   unreadCount > 0

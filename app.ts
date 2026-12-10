@@ -3345,6 +3345,14 @@ const SERVER_DEFAULT_COPY_TRADERS = [
   { id: 't10', name: 'Stable Earner', avatar: '📈', winRate: 97.2, totalProfit: 2100.55, followers: 750, minInvestment: 100, status: 'active', isSimulated: true, createdBy: 'admin', createdAt: Date.now() - (86400000 * 0.4), password: process.env.COPY_TRADER_PASS_T10 || 'stable', description: 'Consistent returns using market neutral strategies.' },
 ];
 
+const NOTIFICATION_RETENTION_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
+
+function isWithinThreeDays(createdAt: any, now = Date.now()): boolean {
+  const ts = Number(createdAt || 0);
+  if (!Number.isFinite(ts) || ts <= 0) return false;
+  return now - ts <= NOTIFICATION_RETENTION_MS;
+}
+
 async function getGlobalNotifications(): Promise<any[]> {
   if (!supabaseAdmin) return [];
   try {
@@ -3354,24 +3362,151 @@ async function getGlobalNotifications(): Promise<any[]> {
       .eq('id', 'global')
       .maybeSingle();
     const list = data?.config?.global_notifications;
-    return Array.isArray(list) ? list : [];
+    const now = Date.now();
+    return Array.isArray(list)
+      ? list.filter((n: any) => n && n.id && isWithinThreeDays(n.createdAt, now))
+      : [];
   } catch {
     return [];
   }
 }
 
-function mergeUserNotifications(rawBotStats: Record<string, any> = {}, globalList: any[] = []) {
+function mergeBotStatsNotifications(rows: any[] = []) {
+  const latest = rows[0]?.bot_stats || {};
+  const notifMap = new Map<string, any>();
+  const readGlobalSet = new Set<string>();
+  const readAllSet = new Set<string>();
+  const now = Date.now();
+
+  for (const row of rows) {
+    const st = row?.bot_stats || {};
+    if (Array.isArray(st.read_global_notifications)) {
+      for (const id of st.read_global_notifications) if (id) readGlobalSet.add(String(id));
+    }
+    if (Array.isArray(st.read_notification_ids)) {
+      for (const id of st.read_notification_ids) if (id) readAllSet.add(String(id));
+    }
+    if (Array.isArray(st.notifications)) {
+      for (const n of st.notifications) {
+        if (!n || !n.id || !isWithinThreeDays(n.createdAt, now)) continue;
+        const id = String(n.id);
+        const prev = notifMap.get(id);
+        const isRead = Boolean(n.read) || Boolean(prev?.read) || readAllSet.has(id);
+        if (isRead) readAllSet.add(id);
+        notifMap.set(id, {
+          ...(prev || {}),
+          ...n,
+          read: isRead
+        });
+      }
+    }
+  }
+
+  for (const [id, n] of notifMap.entries()) {
+    if (readAllSet.has(id) && !n.read) {
+      notifMap.set(id, { ...n, read: true });
+    }
+  }
+
+  return {
+    ...latest,
+    notifications: Array.from(notifMap.values())
+      .sort((a: any, b: any) => Number(b.createdAt || 0) - Number(a.createdAt || 0)),
+    read_global_notifications: Array.from(readGlobalSet),
+    read_notification_ids: Array.from(readAllSet)
+  };
+}
+
+async function writeUserBotStatsSafely(
+  userId: string,
+  updater: (mergedStats: Record<string, any>) => Record<string, any> | null
+): Promise<{ ok: boolean; stats?: Record<string, any>; error?: string }> {
+  if (!supabaseAdmin || !userId) return { ok: false, error: 'Database unavailable' };
+
+  const { data: rows, error: fetchErr } = await supabaseAdmin
+    .from('bot_settings')
+    .select('id, bot_stats, bot_type, updated_at')
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false });
+
+  if (fetchErr) {
+    console.error('[BotSettings-Sync] Fetch error:', fetchErr.message);
+    return { ok: false, error: fetchErr.message };
+  }
+
+  const existingRows = Array.isArray(rows) ? rows : [];
+  const mergedStats = mergeBotStatsNotifications(existingRows);
+  const nextStats = updater(mergedStats);
+  if (!nextStats) {
+    return { ok: true, stats: mergedStats };
+  }
+
+  const nowIso = new Date().toISOString();
+  if (existingRows.length > 0) {
+    const { error: updateErr } = await supabaseAdmin
+      .from('bot_settings')
+      .update({
+        bot_stats: nextStats,
+        updated_at: nowIso
+      })
+      .eq('user_id', userId);
+
+    if (updateErr) {
+      console.error('[BotSettings-Sync] Update error:', updateErr.message);
+      return { ok: false, error: updateErr.message };
+    }
+  } else {
+    const { error: insertErr } = await supabaseAdmin
+      .from('bot_settings')
+      .insert({
+        user_id: userId,
+        bot_type: 'multi',
+        bot_stats: nextStats,
+        updated_at: nowIso
+      });
+
+    if (insertErr) {
+      console.error('[BotSettings-Sync] Insert error:', insertErr.message);
+      return { ok: false, error: insertErr.message };
+    }
+  }
+
+  return { ok: true, stats: nextStats };
+}
+
+function mergeUserNotifications(
+  rawBotStats: Record<string, any> = {},
+  globalList: any[] = [],
+  userCreatedAtMs = 0
+) {
+  const now = Date.now();
   const direct = Array.isArray(rawBotStats.notifications) ? rawBotStats.notifications : [];
   const readGlobalIds = new Set<string>(
     Array.isArray(rawBotStats.read_global_notifications) ? rawBotStats.read_global_notifications : []
   );
+  const readAllIds = new Set<string>(
+    Array.isArray(rawBotStats.read_notification_ids) ? rawBotStats.read_notification_ids : []
+  );
+
+  const isEligible = (createdAt: any) => {
+    const ts = Number(createdAt || 0);
+    if (!isWithinThreeDays(ts, now)) return false;
+    if (userCreatedAtMs > 0 && ts < userCreatedAtMs) return false;
+    return true;
+  };
 
   const byId = new Map<string, any>();
   for (const n of direct) {
-    if (n && n.id) byId.set(String(n.id), n);
+    if (n && n.id && isEligible(n.createdAt)) {
+      const id = String(n.id);
+      byId.set(id, {
+        ...n,
+        read: Boolean(n.read) || readAllIds.has(id)
+      });
+    }
   }
   for (const gn of globalList) {
-    if (gn && gn.id) {
+    if (gn && gn.id && isEligible(gn.createdAt)) {
       const id = String(gn.id);
       if (!byId.has(id)) {
         byId.set(id, {
@@ -3379,8 +3514,8 @@ function mergeUserNotifications(rawBotStats: Record<string, any> = {}, globalLis
           title: gn.title,
           message: gn.message,
           type: gn.type || 'info',
-          read: readGlobalIds.has(id),
-          createdAt: Number(gn.createdAt || Date.now())
+          read: readGlobalIds.has(id) || readAllIds.has(id),
+          createdAt: Number(gn.createdAt || now)
         });
       }
     }
@@ -3407,8 +3542,7 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
       .from('bot_settings')
       .select('*')
       .eq('user_id', userId)
-      .order('updated_at', { ascending: false })
-      .limit(1),
+      .order('updated_at', { ascending: false }),
     supabaseAdmin
       .from('transactions')
       .select('*')
@@ -3478,7 +3612,8 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     }
   }
 
-  const botSettingsData = Array.isArray(botSettingsRes.data) ? botSettingsRes.data[0] : botSettingsRes.data;
+  const botSettingsRows = Array.isArray(botSettingsRes.data) ? botSettingsRes.data : (botSettingsRes.data ? [botSettingsRes.data] : []);
+  const botSettingsData = botSettingsRows[0];
 
   const today = new Date().toISOString().split('T')[0];
   let dailyProfitReal = Number(userData.daily_profit_real || 0);
@@ -3486,7 +3621,9 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
   let dailyTradesReal = Number(userData.daily_trades_real || 0);
   let dailyTradesDemo = Number(userData.daily_trades_demo || 0);
   let lastProfitResetDate = userData.last_profit_reset_date;
-  let rawBotStats = { ...(botSettingsData?.bot_stats || {}) };
+  let rawBotStats = botSettingsRows.length > 1
+    ? mergeBotStatsNotifications(botSettingsRows)
+    : { ...(botSettingsData?.bot_stats || {}) };
   let botLogs = botSettingsData?.bot_logs || [];
 
   if (!lastProfitResetDate) {
@@ -3559,15 +3696,17 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     : null;
 
   const activeAccount = userData.active_account || 'DEMO';
+  const userCreatedAtMs = userData.created_at ? new Date(userData.created_at).getTime() : 0;
   const globalNotifications = Array.isArray(globalSettingsRes?.data?.config?.global_notifications)
     ? globalSettingsRes.data.config.global_notifications
     : [];
-  const userNotifications = mergeUserNotifications(rawBotStats, globalNotifications);
+  const userNotifications = mergeUserNotifications(rawBotStats, globalNotifications, userCreatedAtMs);
   const botStatsSafe = { ...rawBotStats };
   delete botStatsSafe.deposit_suspension;
   delete botStatsSafe.session_start_profits;
   delete botStatsSafe.notifications;
   delete botStatsSafe.read_global_notifications;
+  delete botStatsSafe.read_notification_ids;
   delete botStatsSafe.remediated_payhero_breach_v1;
   delete botStatsSafe.remediated_payhero_breach_withdraw_v2;
 
@@ -4122,10 +4261,14 @@ router.post('/bot/toggle', async (req, res) => {
     const { botId, active, updatePayload } = req.body || {};
     if (!botId) return res.status(400).json({ error: 'Missing botId' });
 
-    const [{ data: userRow }, { data: existing }] = await Promise.all([
+    const [{ data: userRow }, { data: existingRows }] = await Promise.all([
       supabaseAdmin.from('users').select('role, active_account').eq('id', authUser.id).maybeSingle(),
-      supabaseAdmin.from('bot_settings').select('*').eq('user_id', authUser.id).maybeSingle()
+      supabaseAdmin.from('bot_settings').select('*').eq('user_id', authUser.id).order('updated_at', { ascending: false })
     ]);
+
+    const existingList = Array.isArray(existingRows) ? existingRows : [];
+    const existing = existingList[0] || null;
+    const mergedExistingStats = existingList.length > 0 ? mergeBotStatsNotifications(existingList) : {};
 
     const isWizard = botId === 'wizard1' || botId === 'wizard2';
     const isPrivileged = isAdminUser(authUser, userRow?.role) || userRow?.role === 'marketer';
@@ -4134,7 +4277,7 @@ router.post('/bot/toggle', async (req, res) => {
       return res.status(400).json({ error: 'Vertex bots cannot be used with Demo accounts. Please switch to a REAL account.' });
     }
 
-    const unlockedList: string[] = existing?.bot_stats?.unlocked_bot_ids || [];
+    const unlockedList: string[] = mergedExistingStats?.unlocked_bot_ids || [];
     if (isWizard && active && !isPrivileged && !unlockedList.includes(botId)) {
       return res.status(403).json({ error: 'LOCKED' });
     }
@@ -4157,15 +4300,18 @@ router.post('/bot/toggle', async (req, res) => {
       if (botId === 'ai') cleanPayload.ai_active = Boolean(active);
       if (botId === 'custom') cleanPayload.custom_active = Boolean(active);
 
-      const existingActiveStates = existing?.bot_stats?.active_states || {};
+      const existingActiveStates = mergedExistingStats?.active_states || {};
       const payloadActiveStates = updatePayload.bot_stats?.active_states || {};
 
       cleanPayload.bot_stats = {
-        ...(existing?.bot_stats || {}),
+        ...mergedExistingStats,
         ...(updatePayload.bot_stats || {}),
-        deposit_suspension: existing?.bot_stats?.deposit_suspension,
-        unlocked_bot_ids: existing?.bot_stats?.unlocked_bot_ids || [],
-        custom_bots: existing?.bot_stats?.custom_bots || updatePayload.bot_stats?.custom_bots || [],
+        deposit_suspension: mergedExistingStats?.deposit_suspension,
+        unlocked_bot_ids: mergedExistingStats?.unlocked_bot_ids || [],
+        custom_bots: mergedExistingStats?.custom_bots || updatePayload.bot_stats?.custom_bots || [],
+        notifications: mergedExistingStats?.notifications,
+        read_global_notifications: mergedExistingStats?.read_global_notifications,
+        read_notification_ids: mergedExistingStats?.read_notification_ids,
         active_states: {
           ...existingActiveStates,
           ...payloadActiveStates,
@@ -4178,9 +4324,9 @@ router.post('/bot/toggle', async (req, res) => {
       if (botId === 'ai') cleanPayload.ai_active = Boolean(active);
       if (botId === 'custom') cleanPayload.custom_active = Boolean(active);
 
-      const existingActiveStates = existing?.bot_stats?.active_states || {};
+      const existingActiveStates = mergedExistingStats?.active_states || {};
       cleanPayload.bot_stats = {
-        ...(existing?.bot_stats || {}),
+        ...mergedExistingStats,
         active_states: {
           ...existingActiveStates,
           [botId]: Boolean(active)
@@ -4188,9 +4334,9 @@ router.post('/bot/toggle', async (req, res) => {
       };
     }
 
-    const { error } = await supabaseAdmin
-      .from('bot_settings')
-      .upsert(cleanPayload, { onConflict: 'user_id' });
+    const { error } = existingList.length > 0
+      ? await supabaseAdmin.from('bot_settings').update(cleanPayload).eq('user_id', authUser.id)
+      : await supabaseAdmin.from('bot_settings').insert(cleanPayload);
 
     if (error) throw error;
 
@@ -5095,37 +5241,33 @@ async function addUserNotification(
   notification: { id?: string; title: string; message: string; type?: 'info' | 'warning' | 'success' | 'alert' }
 ) {
   if (!supabaseAdmin || !userId) return;
-  const { data: existing } = await supabaseAdmin
-    .from('bot_settings')
-    .select('bot_stats')
-    .eq('user_id', userId)
-    .maybeSingle();
-
-  const currentStats = existing?.bot_stats || {};
-  const list: any[] = Array.isArray(currentStats.notifications) ? [...currentStats.notifications] : [];
   const notifId = notification.id || `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-  if (list.some((n: any) => n.id === notifId)) return;
+  await writeUserBotStatsSafely(userId, (currentStats) => {
+    const now = Date.now();
+    const list: any[] = (Array.isArray(currentStats.notifications) ? currentStats.notifications : [])
+      .filter((n: any) => n && n.id && isWithinThreeDays(n.createdAt, now));
+    if (list.some((n: any) => n.id === notifId)) return null;
 
-  const entry = {
-    id: notifId,
-    title: notification.title,
-    message: notification.message,
-    type: notification.type || 'info',
-    read: false,
-    createdAt: Date.now()
-  };
+    const readIds = new Set<string>(
+      Array.isArray(currentStats.read_notification_ids) ? currentStats.read_notification_ids : []
+    );
 
-  const nextList = [entry, ...list].slice(0, 30);
-  await supabaseAdmin.from('bot_settings').upsert({
-    user_id: userId,
-    bot_type: 'multi',
-    bot_stats: {
+    const entry = {
+      id: notifId,
+      title: notification.title,
+      message: notification.message,
+      type: notification.type || 'info',
+      read: readIds.has(notifId),
+      createdAt: now
+    };
+
+    const nextList = [entry, ...list];
+    return {
       ...currentStats,
       notifications: nextList
-    },
-    updated_at: new Date().toISOString()
-  }, { onConflict: 'user_id' });
+    };
+  });
 }
 
 router.post('/notifications/read', async (req, res) => {
@@ -5134,53 +5276,69 @@ router.post('/notifications/read', async (req, res) => {
   if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
 
   const { notificationId } = req.body || {};
-  const [{ data: existing }, globalList] = await Promise.all([
-    supabaseAdmin
-      .from('bot_settings')
-      .select('bot_stats')
-      .eq('user_id', authUser.id)
-      .maybeSingle(),
-    getGlobalNotifications()
+  const [globalList, { data: userRow }] = await Promise.all([
+    getGlobalNotifications(),
+    supabaseAdmin.from('users').select('created_at').eq('id', authUser.id).maybeSingle()
   ]);
+  const userCreatedAtMs = userRow?.created_at ? new Date(userRow.created_at).getTime() : 0;
+  const now = Date.now();
 
-  const currentStats = existing?.bot_stats || {};
-  const list: any[] = Array.isArray(currentStats.notifications) ? currentStats.notifications : [];
-  const nextList = list.map((n: any) =>
-    !notificationId || n.id === notificationId ? { ...n, read: true } : n
-  );
+  const saveResult = await writeUserBotStatsSafely(authUser.id, (currentStats) => {
+    const list: any[] = (Array.isArray(currentStats.notifications) ? currentStats.notifications : [])
+      .filter((n: any) => n && n.id && isWithinThreeDays(n.createdAt, now));
+    const nextReadAllSet = new Set<string>(
+      Array.isArray(currentStats.read_notification_ids) ? currentStats.read_notification_ids : []
+    );
+    const nextReadGlobalSet = new Set<string>(
+      Array.isArray(currentStats.read_global_notifications) ? currentStats.read_global_notifications : []
+    );
 
-  const existingReadGlobals: string[] = Array.isArray(currentStats.read_global_notifications)
-    ? currentStats.read_global_notifications
-    : [];
-  const nextReadGlobalSet = new Set<string>(existingReadGlobals);
-  if (!notificationId) {
-    for (const gn of globalList) {
-      if (gn?.id) nextReadGlobalSet.add(String(gn.id));
+    if (!notificationId) {
+      for (const n of list) {
+        if (n?.id) nextReadAllSet.add(String(n.id));
+      }
+      for (const gn of globalList) {
+        if (gn?.id && (!userCreatedAtMs || Number(gn.createdAt || 0) >= userCreatedAtMs)) {
+          nextReadAllSet.add(String(gn.id));
+          nextReadGlobalSet.add(String(gn.id));
+        }
+      }
+    } else {
+      const targetId = String(notificationId);
+      nextReadAllSet.add(targetId);
+      if (globalList.some((gn: any) => String(gn?.id) === targetId)) {
+        nextReadGlobalSet.add(targetId);
+      }
     }
-  } else {
-    if (globalList.some((gn: any) => gn?.id === notificationId)) {
-      nextReadGlobalSet.add(String(notificationId));
-    }
+
+    const nextList = list.map((n: any) => {
+      const id = String(n?.id || '');
+      const shouldRead = !notificationId || id === String(notificationId) || nextReadAllSet.has(id);
+      return shouldRead ? { ...n, read: true } : n;
+    });
+
+    const activeGlobalIds = new Set(globalList.map((g: any) => String(g?.id || '')));
+    const activeDirectIds = new Set(nextList.map((n: any) => String(n?.id || '')));
+    const nextReadGlobals = Array.from(nextReadGlobalSet).filter((id) => activeGlobalIds.has(id));
+    const nextReadAllIds = Array.from(nextReadAllSet).filter(
+      (id) => activeGlobalIds.has(id) || activeDirectIds.has(id)
+    );
+
+    return {
+      ...currentStats,
+      notifications: nextList,
+      read_global_notifications: nextReadGlobals,
+      read_notification_ids: nextReadAllIds
+    };
+  });
+
+  if (!saveResult.ok) {
+    return res.status(500).json({ error: saveResult.error || 'Failed to persist notification read status' });
   }
-  const activeGlobalIds = new Set(globalList.map((g: any) => String(g?.id || '')));
-  const nextReadGlobals = Array.from(nextReadGlobalSet).filter((id) => activeGlobalIds.has(id));
-
-  const nextStats = {
-    ...currentStats,
-    notifications: nextList,
-    read_global_notifications: nextReadGlobals
-  };
-
-  await supabaseAdmin.from('bot_settings').upsert({
-    user_id: authUser.id,
-    bot_type: 'multi',
-    bot_stats: nextStats,
-    updated_at: new Date().toISOString()
-  }, { onConflict: 'user_id' });
 
   return res.json({
     success: true,
-    notifications: mergeUserNotifications(nextStats, globalList)
+    notifications: mergeUserNotifications(saveResult.stats || {}, globalList, userCreatedAtMs)
   });
 });
 
@@ -5235,20 +5393,21 @@ router.post('/admin/notifications/broadcast', async (req, res) => {
     .eq('id', 'global')
     .maybeSingle();
 
+  const now = Date.now();
   const currentConfig = existingRow?.config || {};
-  const existingBroadcasts: any[] = Array.isArray(currentConfig.global_notifications)
+  const existingBroadcasts: any[] = (Array.isArray(currentConfig.global_notifications)
     ? currentConfig.global_notifications
-    : [];
+    : []).filter((n: any) => n && n.id && isWithinThreeDays(n.createdAt, now));
 
   const newEntry = {
-    id: `global-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: `global-${now}-${Math.random().toString(36).slice(2, 7)}`,
     title: rawTitle,
     message: rawMessage,
     type: safeType,
-    createdAt: Date.now()
+    createdAt: now
   };
 
-  const nextBroadcasts = [newEntry, ...existingBroadcasts].slice(0, 30);
+  const nextBroadcasts = [newEntry, ...existingBroadcasts];
 
   const { error } = await supabaseAdmin.from('platform_settings').upsert({
     id: 'global',
