@@ -13,6 +13,8 @@ import {
   FileText,
   Upload,
   AlertCircle,
+  AlertTriangle,
+  Info,
   X,
   Settings2,
   Clock
@@ -23,7 +25,9 @@ import { useNavigate } from 'react-router-dom';
 import AlertModal from '../components/AlertModal';
 
 export default function Profile() {
-  const { user, updateProfile, logout, submitVerification } = useStore();
+  const { user, updateProfile, logout, submitVerification, markNotificationsRead } = useStore();
+  const notifications = user?.notifications || [];
+  const unreadNotifCount = notifications.filter((n) => !n.read).length;
   const navigate = useNavigate();
   const [username, setUsername] = useState(user?.username || '');
   const [email, setEmail] = useState(user?.email || '');
@@ -202,14 +206,21 @@ export default function Profile() {
               key={i}
               onClick={() => setActiveTab(item.label)}
               className={cn(
-                "w-full flex items-center gap-4 p-4 rounded-2xl transition-all font-medium",
+                "w-full flex items-center justify-between gap-4 p-4 rounded-2xl transition-all font-medium",
                 activeTab === item.label 
                   ? "bg-blue-600 text-white shadow-lg shadow-blue-600/20" 
                   : "text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-900 hover:text-slate-900 dark:hover:text-white"
               )}
             >
-              <item.icon size={20} />
-              {item.label}
+              <span className="flex items-center gap-4">
+                <item.icon size={20} />
+                {item.label}
+              </span>
+              {item.label === 'Notifications' && unreadNotifCount > 0 && (
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-red-600 text-white">
+                  {unreadNotifCount}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -474,7 +485,82 @@ export default function Profile() {
             </div>
           )}
 
-          {activeTab !== 'Personal Info' && activeTab !== 'Verification' && (
+          {activeTab === 'Notifications' && (
+            <div className="bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-[32px] p-8 shadow-sm dark:shadow-none">
+              <div className="flex items-center justify-between mb-6">
+                <div>
+                  <h3 className="text-xl font-bold text-slate-900 dark:text-white">Notifications</h3>
+                  <p className="text-xs text-slate-500 mt-1">Important account and platform notices</p>
+                </div>
+                {unreadNotifCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => markNotificationsRead()}
+                    className="text-xs font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    Mark all as read
+                  </button>
+                )}
+              </div>
+
+              {notifications.length === 0 ? (
+                <div className="py-12 text-center">
+                  <div className="w-16 h-16 bg-slate-100 dark:bg-slate-800 rounded-full flex items-center justify-center mx-auto mb-4 text-slate-400">
+                    <Bell size={28} />
+                  </div>
+                  <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">No notifications right now</p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {notifications.map((notif) => (
+                    <div
+                      key={notif.id}
+                      onClick={() => {
+                        if (!notif.read) markNotificationsRead(notif.id);
+                      }}
+                      className={cn(
+                        "p-4 rounded-2xl border transition-all flex gap-3 items-start cursor-pointer",
+                        !notif.read
+                          ? "bg-amber-500/5 border-amber-500/30"
+                          : "bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800"
+                      )}
+                    >
+                      <div
+                        className={cn(
+                          "w-9 h-9 rounded-xl flex items-center justify-center shrink-0",
+                          notif.type === 'warning' || notif.type === 'alert'
+                            ? "bg-amber-500/15 text-amber-500"
+                            : notif.type === 'success'
+                            ? "bg-emerald-500/15 text-emerald-500"
+                            : "bg-blue-500/15 text-blue-500"
+                        )}
+                      >
+                        {notif.type === 'warning' || notif.type === 'alert' ? (
+                          <AlertTriangle size={18} />
+                        ) : notif.type === 'success' ? (
+                          <CheckCircle2 size={18} />
+                        ) : (
+                          <Info size={18} />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <h4 className="text-sm font-bold text-slate-900 dark:text-white">{notif.title}</h4>
+                          {!notif.read && (
+                            <span className="px-2 py-0.5 rounded-full bg-red-600 text-white text-[10px] font-bold">New</span>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">{notif.message}</p>
+                        <p className="text-[10px] text-slate-400 mt-2">{new Date(notif.createdAt).toLocaleString()}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab !== 'Personal Info' && activeTab !== 'Verification' && activeTab !== 'Notifications' && (
             <div className="bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-[32px] p-12 text-center shadow-sm dark:shadow-none">
               <div className="w-20 h-20 bg-slate-100 dark:bg-slate-800 rounded-full flex items-center justify-center mx-auto mb-6 text-slate-400">
                 <Settings2 size={40} />

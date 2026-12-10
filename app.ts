@@ -2324,23 +2324,19 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
     const statusLower = (apiData.status || '').toLowerCase();
     const apiSuccess = apiData.success === true || apiData.success === 'true' || apiData.success === 1 || apiData.success === '1';
     
-    // More robust success check: either explicit success flag OR a successful status
-    const isSuccess = (apiSuccess && ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower)) || 
-                     ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower) ||
-                     apiData.ResultCode === 0 || apiData.result_code === 0;
-                     
     const isFailed = statusLower === 'failed' || statusLower === 'cancelled' || statusLower === 'rejected' || 
                     statusLower === 'declined' || statusLower === 'void' || statusLower === 'expired' ||
                     (statusLower && (statusLower.includes('fail') || statusLower.includes('cancel') || statusLower.includes('decline'))) ||
-                    (apiData.ResultCode !== undefined && apiData.ResultCode !== 0) || 
+                    (apiData.ResultCode !== undefined && apiData.ResultCode !== 0 && apiData.ResultCode !== '0') || 
                     (apiData.message || '').toLowerCase().includes('cancelled') ||
                     (apiData.message || '').toLowerCase().includes('failed') ||
                     (apiData.message || '').toLowerCase().includes('rejected');
 
-    // Clean up unhelpful messages
-    if (apiData.message && apiData.message.toLowerCase().includes('status retrieved')) {
-      // Do not force a failure message here, let the status logic decide
-    }
+    const isSuccess = !isFailed && (
+                     (apiSuccess && ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower)) || 
+                     ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower) ||
+                     apiData.ResultCode === 0 || apiData.result_code === 0
+                    );
 
     if (isSuccess) {
       if (supabaseAdmin) {
@@ -2355,6 +2351,19 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
         let tx = txList?.find(t => t.status === 'pending') || txList?.find(t => t.status === 'rejected');
         
         if (tx) {
+          const isPayheroTx = String(tx.method || '').toLowerCase().includes('payhero');
+          const finapiMpesaReceipt = extractVerifiedMpesaReceipt(apiData, [
+            transaction_id, tx.external_id, apiData.reference, apiData.transaction_reference, apiData.external_reference, apiData.CheckoutRequestID
+          ]);
+          if (isPayheroTx && !finapiMpesaReceipt) {
+            return res.json({
+              success: false,
+              status: 'pending',
+              message: 'Awaiting verified PayHero M-Pesa receipt',
+              db_status: tx.status || 'pending'
+            });
+          }
+
           console.log(`[FinAPI Verify] Updating transaction ${tx.id} to completed...`);
           const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
           const kesReceived = Number(apiData.Amount || apiData.amount || 0);
@@ -2371,7 +2380,11 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
             
             const { data: updatedRows } = await supabaseAdmin
               .from('transactions')
-              .update({ status: 'completed', amount: usdToCredit })
+              .update({
+                status: 'completed',
+                amount: usdToCredit,
+                ...(finapiMpesaReceipt && isPayheroTx ? { method: `PayHero M-Pesa (${finapiMpesaReceipt})` } : {})
+              })
               .eq('id', tx.id)
               .not('status', 'in', '("completed","success","successful")')
               .select('id, account_type');
@@ -2384,6 +2397,8 @@ router.get(['/finapi/verify/:transaction_id', '/api/verify-payment/:transaction_
                 await supabaseAdmin.from('users').update({ [balField]: newBalance }).eq('id', tx.user_id);
               }
             }
+          } else if (finapiMpesaReceipt && isPayheroTx) {
+            await supabaseAdmin.from('transactions').update({ method: `PayHero M-Pesa (${finapiMpesaReceipt})` }).eq('id', tx.id);
           }
           await clearDepositSuspension(tx.user_id);
         }
@@ -2453,17 +2468,19 @@ router.post(['/finapi/webhook', '/api/finapi/webhook/'], async (req, res) => {
     const statusLower = (status || '').toLowerCase();
     const apiSuccess = req.body.success === true || req.body.success === 'true' || req.body.success === 1 || req.body.success === '1';
     
-    const isSuccess = (apiSuccess && ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower)) || 
-                     ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower) ||
-                     req.body.ResultCode === 0 || req.body.result_code === 0;
-                     
     const isFailed = statusLower === 'failed' || statusLower === 'cancelled' || statusLower === 'rejected' || 
                     statusLower === 'declined' || statusLower === 'void' || statusLower === 'expired' ||
                     (statusLower && (statusLower.includes('fail') || statusLower.includes('cancel') || statusLower.includes('decline'))) ||
-                    (req.body.ResultCode !== undefined && req.body.ResultCode !== 0) ||
+                    (req.body.ResultCode !== undefined && req.body.ResultCode !== 0 && req.body.ResultCode !== '0') ||
                     (req.body.message || '').toLowerCase().includes('cancelled') ||
                     (req.body.message || '').toLowerCase().includes('failed') ||
                     (req.body.message || '').toLowerCase().includes('rejected');
+
+    const isSuccess = !isFailed && (
+                     (apiSuccess && ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower)) || 
+                     ['success', 'completed', 'successful', 'paid', 'settled', 'done'].includes(statusLower) ||
+                     req.body.ResultCode === 0 || req.body.result_code === 0
+                    );
 
     try {
       if (!supabaseAdmin) throw new Error('Supabase admin not configured');
@@ -2502,6 +2519,15 @@ router.post(['/finapi/webhook', '/api/finapi/webhook/'], async (req, res) => {
       }
 
       if (isSuccess) {
+        if (String(tx.method || '').toLowerCase().includes('payhero')) {
+          const webhookReceipt = extractVerifiedMpesaReceipt(req.body, [
+            transaction_id, reference, tx.external_id, req.body.reference, req.body.transaction_reference
+          ]);
+          if (!webhookReceipt) {
+            console.warn(`[FinAPI Webhook] Ignoring PayHero-marked tx ${tx.id} without verified M-Pesa receipt.`);
+            return res.json({ success: true, message: 'Awaiting verified PayHero M-Pesa receipt' });
+          }
+        }
         console.log(`[FinAPI Webhook] Crediting user ${tx.user_id} for transaction ${tx.id}. Amount: $${tx.amount}`);
         
         const usdAmount = Number(tx.amount);
@@ -2629,6 +2655,143 @@ app.get('/api/server-time', (req, res) => {
   res.json({ server_time_iso: new Date().toISOString() });
 });
 
+function isValidMpesaReceiptCode(raw: any, excludedRefs: Array<string | null | undefined> = []): string | null {
+  if (raw === undefined || raw === null) return null;
+  const code = String(raw).trim().toUpperCase();
+  if (!code || ['NULL', 'UNDEFINED', 'NONE', 'N/A', 'PENDING', 'FAILED'].includes(code)) return null;
+  const excluded = new Set(
+    excludedRefs.filter(Boolean).map(r => String(r).trim().toUpperCase())
+  );
+  if (excluded.has(code)) return null;
+  // Reject internal references (PH...) and PayHero request UUIDs / CheckoutRequestIDs (which contain hyphens or underscores)
+  if (code.includes('-') || code.includes('_')) return null;
+  if (/^PH\d+$/.test(code) || code.startsWith('WS_CO_')) return null;
+  // Authentic Safaricom M-Pesa receipt codes are 6-20 uppercase alphanumeric characters containing letters (e.g. UL7MJ5VMBS)
+  if (!/^[A-Z0-9]{6,20}$/.test(code) || !/[A-Z]/.test(code)) return null;
+  return code;
+}
+
+function extractVerifiedMpesaReceipt(data: any, excludedRefs: Array<string | null | undefined> = []): string | null {
+  if (!data || typeof data !== 'object') return null;
+
+  const candidates: any[] = [
+    data.provider_reference,
+    data.MpesaReceiptNumber,
+    data.mpesa_receipt_number,
+    data.mpesa_receipt,
+    data.receipt_number,
+    data.mpesa_reference,
+    data.ThirdPartyTransID,
+    data.third_party_reference
+  ];
+
+  const metaItems = data.CallbackMetadata?.Item || data.callback_metadata?.Item;
+  if (Array.isArray(metaItems)) {
+    const receiptItem = metaItems.find((item: any) =>
+      String(item?.Name || item?.name || '').toLowerCase() === 'mpesareceiptnumber'
+    );
+    if (receiptItem?.Value !== undefined) {
+      candidates.unshift(receiptItem.Value);
+    }
+  }
+
+  for (const raw of candidates) {
+    const valid = isValidMpesaReceiptCode(raw, excludedRefs);
+    if (valid) return valid;
+  }
+
+  return null;
+}
+
+async function verifyPayheroWithApi(
+  payheroRef: string | null,
+  externalRef: string | null
+): Promise<{ state: 'confirmed' | 'failed' | 'pending' | 'unavailable'; receipt?: string; kesAmount?: number }> {
+  const authHeader = getPayheroAuthHeader();
+  if (!authHeader) return { state: 'unavailable' };
+
+  const refsToQuery = [payheroRef, externalRef].filter(Boolean) as string[];
+  for (const ref of refsToQuery) {
+    try {
+      const statusRes = await axios.get(`${PAYHERO_BASE_URL}/transaction-status?reference=${encodeURIComponent(ref)}`, {
+        headers: {
+          'Authorization': authHeader,
+          'Content-Type': 'application/json'
+        },
+        timeout: 5000
+      });
+      const pData = statusRes.data || {};
+      const pStatus = (pData.status || pData.Status || '').toString().trim().toUpperCase();
+      const pMsg = (pData.message || pData.ResultDesc || pData.result_desc || '').toString().toLowerCase();
+      const pResultCode = pData.ResultCode ?? pData.result_code;
+      const hasResultCode = pResultCode !== undefined && pResultCode !== null && String(pResultCode).trim() !== '';
+      const isZeroResultCode = hasResultCode && (pResultCode === 0 || String(pResultCode).trim() === '0');
+      const isNonZeroResultCode = hasResultCode && !isZeroResultCode;
+      const isPending = ['PENDING', 'QUEUED', 'PROCESSING', 'WAITING', 'IN_PROGRESS', 'INITIATED'].includes(pStatus);
+
+      const isFailed = !isPending && (
+        pData.success === false ||
+        ['FAILED', 'CANCELLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'TIMEOUT', 'DECLINED'].includes(pStatus) ||
+        pStatus.includes('FAIL') || pStatus.includes('CANCEL') || pStatus.includes('REJECT') ||
+        isNonZeroResultCode ||
+        pMsg.includes('cancel') || pMsg.includes('fail') || pMsg.includes('reject')
+      );
+      if (isFailed) return { state: 'failed' };
+
+      const receipt = extractVerifiedMpesaReceipt(pData, [
+        payheroRef, externalRef, pData.reference, pData.transaction_reference, pData.external_reference, pData.CheckoutRequestID
+      ]);
+      const isSuccess = !isPending && (
+        ['SUCCESS', 'COMPLETED', 'COMPLETE', 'SUCCESSFUL', 'PAID'].includes(pStatus) || isZeroResultCode
+      ) && Boolean(receipt);
+
+      if (isSuccess && receipt) {
+        return { state: 'confirmed', receipt, kesAmount: Number(pData.amount ?? pData.Amount ?? 0) };
+      }
+      if (isPending) return { state: 'pending' };
+    } catch {
+      // Try next reference or transactions list
+    }
+  }
+
+  try {
+    const listRes = await axios.get(`${PAYHERO_BASE_URL}/transactions?per=15`, {
+      headers: {
+        'Authorization': authHeader,
+        'Content-Type': 'application/json'
+      },
+      timeout: 5000
+    });
+    const transactionsList = listRes.data?.transactions || [];
+    const matchedTx = transactionsList.find((pt: any) =>
+      (externalRef && pt.external_reference === externalRef) ||
+      (payheroRef && (pt.transaction_reference === payheroRef || pt.reference === payheroRef))
+    );
+    if (matchedTx) {
+      const mStatus = (matchedTx.status || '').toString().trim().toUpperCase();
+      if (['FAILED', 'CANCELLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'TIMEOUT', 'DECLINED'].includes(mStatus)) {
+        return { state: 'failed' };
+      }
+      const receipt = extractVerifiedMpesaReceipt(matchedTx, [
+        payheroRef, externalRef, matchedTx.transaction_reference, matchedTx.external_reference, matchedTx.reference
+      ]);
+      if (
+        ['SUCCESS', 'COMPLETED', 'COMPLETE', 'SUCCESSFUL', 'PAID'].includes(mStatus) &&
+        matchedTx.transaction_type === 'inbound_payment' &&
+        Number(matchedTx.amount) > 0 &&
+        receipt
+      ) {
+        return { state: 'confirmed', receipt, kesAmount: Number(matchedTx.amount || 0) };
+      }
+      return { state: 'pending' };
+    }
+  } catch {
+    // Ignore
+  }
+
+  return { state: 'pending' };
+}
+
 // PayHero Webhook / Callback handler
 router.post([
   '/payhero/callback',
@@ -2641,28 +2804,47 @@ router.post([
   console.log('[PayHero Callback] Received payload:', JSON.stringify(req.body, null, 2));
 
   const payload = req.body?.response || req.body || {};
-  const statusStr = (payload.status || '').toString().toLowerCase();
-  const messageStr = (payload.message || payload.ResultDesc || '').toString().toLowerCase();
+  const statusStr = (payload.status ?? payload.Status ?? '').toString().trim().toLowerCase();
+  const messageStr = (payload.message || payload.ResultDesc || payload.result_desc || '').toString().toLowerCase();
+  const resultCode = payload.ResultCode ?? payload.result_code;
+  const hasResultCode = resultCode !== undefined && resultCode !== null && String(resultCode).trim() !== '';
+  const isZeroResultCode = hasResultCode && (resultCode === 0 || String(resultCode).trim() === '0');
+  const isNonZeroResultCode = hasResultCode && !isZeroResultCode;
 
-  const isSuccess = payload.success === true || ['success', 'completed', 'successful', 'paid'].includes(statusStr);
-  const isFailure = payload.success === false ||
-    ['failed', 'rejected', 'cancelled', 'canceled'].includes(statusStr) ||
-    (payload.ResultCode !== undefined && payload.ResultCode !== 0) ||
+  const isExplicitPending = ['pending', 'queued', 'processing', 'waiting', 'in_progress', 'initiated'].includes(statusStr);
+  const isFailure = !isExplicitPending && (
+    payload.success === false ||
+    (req.body?.status === false && req.body?.response) ||
+    ['failed', 'rejected', 'cancelled', 'canceled', 'error', 'expired', 'timeout', 'declined'].includes(statusStr) ||
+    statusStr.includes('fail') ||
+    statusStr.includes('cancel') ||
+    statusStr.includes('reject') ||
+    statusStr.includes('declin') ||
+    isNonZeroResultCode ||
     messageStr.includes('cancelled') ||
     messageStr.includes('canceled') ||
     messageStr.includes('failed') ||
-    messageStr.includes('reject');
+    messageStr.includes('reject') ||
+    messageStr.includes('insufficient')
+  );
+
+  const isConfirmedStatus = !isFailure && !isExplicitPending && (
+    ['success', 'completed', 'complete', 'successful', 'paid'].includes(statusStr) ||
+    isZeroResultCode
+  );
 
   const possibleRefs = [
     payload.external_reference,
+    payload.ExternalReference,
     payload.reference,
     payload.transaction_reference,
     payload.provider_reference,
+    payload.MpesaReceiptNumber,
     payload.MerchantRequestID,
     payload.CheckoutRequestID
   ].filter(Boolean).map(String);
 
-  console.log(`[PayHero Callback] Status: "${statusStr}", isSuccess: ${isSuccess}, isFailure: ${isFailure}, refs:`, possibleRefs);
+  console.log(`[PayHero Callback] Status: "${statusStr}", isConfirmedStatus: ${isConfirmedStatus}, isFailure: ${isFailure}, refs:`, possibleRefs);
 
   if (possibleRefs.length === 0) {
     console.warn('[PayHero Callback] No reference found in payload.');
@@ -2718,14 +2900,42 @@ router.post([
       return res.json({ success: true, message: 'Already processed' });
     }
 
-    if (isSuccess) {
+    const mpesaReceipt = extractVerifiedMpesaReceipt(payload, [
+      payload.external_reference,
+      payload.ExternalReference,
+      payload.reference,
+      payload.transaction_reference,
+      payload.MerchantRequestID,
+      payload.CheckoutRequestID,
+      tx.external_id
+    ]);
+
+    if (isConfirmedStatus && mpesaReceipt) {
+      // Cross-verify against PayHero live API so forged callbacks or incomplete states can NEVER credit
+      const methodMatch = (tx.method || '').match(/PayHero M-Pesa \(([^)]+)\)/);
+      const dbPayheroRef = methodMatch ? methodMatch[1] : (payload.reference || payload.transaction_reference || null);
+      const liveCheck = await verifyPayheroWithApi(dbPayheroRef, tx.external_id || null);
+
+      if (liveCheck.state === 'failed') {
+        console.warn(`[PayHero Callback] Live PayHero API reports FAILED for ${tx.id}. Rejecting instead of crediting.`);
+        await supabaseAdmin.from('transactions').update({ status: 'rejected' }).eq('id', tx.id);
+        await evaluateDepositSuspension(tx.user_id, { justFailed: true });
+        return res.json({ success: true, message: 'Callback rejected after live PayHero verification' });
+      }
+
+      if (liveCheck.state !== 'confirmed') {
+        console.warn(`[PayHero Callback] Live PayHero API has not confirmed ${tx.id} with an M-Pesa receipt yet (state=${liveCheck.state}). Holding pending.`);
+        return res.json({ success: true, message: 'Awaiting live PayHero confirmation' });
+      }
+
+      const verifiedReceipt = liveCheck.receipt || mpesaReceipt;
       const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
-      const kesReceived = Number(payload.amount || 0);
+      const kesReceived = Number(liveCheck.kesAmount || payload.amount || payload.Amount || 0);
       const usdToCredit = kesReceived > 0 ? (kesReceived / usdKesRate) : Number(tx.amount);
 
-      console.log(`[PayHero Callback] Confirmed success for ${tx.id}. Crediting $${usdToCredit.toFixed(2)} to user ${tx.user_id}...`);
+      console.log(`[PayHero Callback] Confirmed success for ${tx.id} with live M-Pesa receipt ${verifiedReceipt}. Crediting $${usdToCredit.toFixed(2)} to user ${tx.user_id}...`);
 
-      const methodLabel = `PayHero M-Pesa (${payload.provider_reference || payload.reference || payload.transaction_reference || tx.external_id})`;
+      const methodLabel = `PayHero M-Pesa (${verifiedReceipt})`;
 
       // 1. Try RPC for atomic balance increment
       const { error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
@@ -2763,6 +2973,8 @@ router.post([
         }).eq('id', tx.id);
       }
       await clearDepositSuspension(tx.user_id);
+    } else if (isConfirmedStatus && !mpesaReceipt) {
+      console.warn(`[PayHero Callback] Received success-like callback for ${tx.id} without a verified M-Pesa receipt code. Keeping pending.`);
     } else if (isFailure) {
       console.log(`[PayHero Callback] Marking transaction ${tx.id} as rejected due to cancellation/failure.`);
       await supabaseAdmin.from('transactions').update({
@@ -2885,59 +3097,49 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
 
           if (statusRes && statusRes.data) {
             const pData = statusRes.data || {};
-            const pStatus = (pData.status || '').toString().toUpperCase();
-            const pMsg = (pData.message || pData.ResultDesc || '').toString().toLowerCase();
+            const pStatus = (pData.status || pData.Status || '').toString().trim().toUpperCase();
+            const pMsg = (pData.message || pData.ResultDesc || pData.result_desc || '').toString().toLowerCase();
+            const pResultCode = pData.ResultCode ?? pData.result_code;
+            const hasResultCode = pResultCode !== undefined && pResultCode !== null && String(pResultCode).trim() !== '';
+            const isZeroResultCode = hasResultCode && (pResultCode === 0 || String(pResultCode).trim() === '0');
+            const isNonZeroResultCode = hasResultCode && !isZeroResultCode;
 
-            const isExplicitPending = pStatus === 'PENDING' || pStatus === 'QUEUED' || pStatus === 'PROCESSING' || pStatus === 'WAITING' || pStatus === 'IN_PROGRESS';
+            const isExplicitPending = ['PENDING', 'QUEUED', 'PROCESSING', 'WAITING', 'IN_PROGRESS', 'INITIATED'].includes(pStatus);
 
-            const pSuccess = (pData.success === true || pStatus === 'SUCCESS' || pStatus === 'COMPLETED') && !isExplicitPending;
             const pFailed = !isExplicitPending && (
-              pStatus === 'FAILED' ||
-              pStatus === 'CANCELLED' ||
-              pStatus === 'REJECTED' ||
-              (pData.ResultCode !== undefined && pData.ResultCode !== 0 && pData.ResultCode !== '0') ||
+              pData.success === false ||
+              ['FAILED', 'CANCELLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'TIMEOUT', 'DECLINED'].includes(pStatus) ||
+              pStatus.includes('FAIL') ||
+              pStatus.includes('CANCEL') ||
+              pStatus.includes('REJECT') ||
+              pStatus.includes('DECLIN') ||
+              isNonZeroResultCode ||
               pMsg.includes('cancelled') ||
               pMsg.includes('canceled') ||
+              pMsg.includes('failed') ||
               pMsg.includes('declined') ||
-              pMsg.includes('rejected')
+              pMsg.includes('rejected') ||
+              pMsg.includes('insufficient')
             );
 
-            if (pSuccess && tx.status !== 'completed' && tx.status !== 'successful') {
-              console.log(`[PayHero Verify] Transaction ${tx.id} successfully completed. Crediting balance...`);
-              const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
-              const kesReceived = Number(pData.amount || 0);
-              const usdToCredit = kesReceived > 0 ? (kesReceived / usdKesRate) : Number(tx.amount);
+            const mpesaReceipt = extractVerifiedMpesaReceipt(pData, [
+              reference,
+              payheroRef,
+              tx.external_id,
+              pData.reference,
+              pData.transaction_reference,
+              pData.external_reference,
+              pData.ExternalReference,
+              pData.CheckoutRequestID,
+              pData.MerchantRequestID
+            ]);
 
-              const methodLabel = `PayHero M-Pesa (${pData.provider_reference || pData.reference || reference})`;
+            const pSuccess = !pFailed && !isExplicitPending && (
+              ['SUCCESS', 'COMPLETED', 'COMPLETE', 'SUCCESSFUL', 'PAID'].includes(pStatus) ||
+              isZeroResultCode
+            ) && Boolean(mpesaReceipt);
 
-              const { error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
-                t_id: tx.id,
-                u_id: tx.user_id,
-                amount: usdToCredit
-              });
-
-              if (rpcError) {
-                await supabaseAdmin.from('transactions').update({
-                  status: 'successful',
-                  amount: usdToCredit,
-                  method: methodLabel
-                }).eq('id', tx.id);
-              } else {
-                await supabaseAdmin.from('transactions').update({
-                  method: methodLabel
-                }).eq('id', tx.id);
-              }
-
-              await clearDepositSuspension(tx.user_id);
-
-              return res.json({
-                success: true,
-                status: 'completed',
-                isSuccess: true,
-                isFailed: false,
-                amount: usdToCredit
-              });
-            } else if (pFailed && tx.status !== 'completed') {
+            if (pFailed && tx.status !== 'completed' && tx.status !== 'successful') {
               console.log(`[PayHero Verify] Transaction ${tx.id} resolved with status: ${pStatus || 'cancelled'}`);
               await supabaseAdmin.from('transactions').update({ status: 'rejected' }).eq('id', tx.id);
               const susp = await evaluateDepositSuspension(tx.user_id, { justFailed: true });
@@ -2953,30 +3155,14 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
                 message: pData.message || pData.ResultDesc || 'Payment was cancelled on your phone.'
               });
             }
-          }
 
-          // 3. Check account transactions list as fallback to catch completed M-Pesa payments
-          try {
-            const listRes = await axios.get(`${PAYHERO_BASE_URL}/transactions?per=10`, {
-              headers: {
-                'Authorization': authHeader,
-                'Content-Type': 'application/json'
-              },
-              timeout: 5000
-            });
-
-            const transactionsList = listRes.data?.transactions || [];
-            const matchedTx = transactionsList.find((pt: any) =>
-              (pt.external_reference && (pt.external_reference === tx.external_id || pt.external_reference === reference)) ||
-              (payheroRef && pt.transaction_reference === payheroRef)
-            );
-
-            if (matchedTx && matchedTx.transaction_type === 'inbound_payment' && matchedTx.amount > 0) {
-              console.log(`[PayHero Verify] Found matching successful payment in PayHero list for tx ${tx.id}!`);
+            if (pSuccess && mpesaReceipt && tx.status !== 'completed' && tx.status !== 'successful') {
+              console.log(`[PayHero Verify] Transaction ${tx.id} confirmed by PayHero with M-Pesa receipt ${mpesaReceipt}. Crediting balance...`);
               const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
-              const kesReceived = Number(matchedTx.amount || 0);
+              const kesReceived = Number(pData.amount ?? pData.Amount ?? 0);
               const usdToCredit = kesReceived > 0 ? (kesReceived / usdKesRate) : Number(tx.amount);
-              const methodLabel = `PayHero M-Pesa (${matchedTx.provider_reference || matchedTx.transaction_reference || reference})`;
+
+              const methodLabel = `PayHero M-Pesa (${mpesaReceipt})`;
 
               const { error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
                 t_id: tx.id,
@@ -2985,11 +3171,23 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
               });
 
               if (rpcError) {
-                await supabaseAdmin.from('transactions').update({
+                const { data: updatedRows } = await supabaseAdmin.from('transactions').update({
                   status: 'successful',
                   amount: usdToCredit,
                   method: methodLabel
-                }).eq('id', tx.id);
+                })
+                .eq('id', tx.id)
+                .not('status', 'in', '("completed","success","successful")')
+                .select('id, account_type');
+
+                if (updatedRows && updatedRows.length > 0) {
+                  const balField = updatedRows[0].account_type === 'DEMO' ? 'demo_balance' : 'real_balance';
+                  const { data: userData } = await supabaseAdmin.from('users').select(balField).eq('id', tx.user_id).single();
+                  if (userData) {
+                    const newBal = Math.max(0, Number((Number((userData as any)[balField] || 0) + usdToCredit).toFixed(2)));
+                    await supabaseAdmin.from('users').update({ [balField]: newBal }).eq('id', tx.user_id);
+                  }
+                }
               } else {
                 await supabaseAdmin.from('transactions').update({
                   method: methodLabel
@@ -3005,6 +3203,111 @@ router.get(['/payhero/verify/:reference', '/api/payhero/verify/:reference'], asy
                 isFailed: false,
                 amount: usdToCredit
               });
+            }
+          }
+
+          // 3. Check account transactions list as fallback ONLY for explicitly completed inbound payments with a verified M-Pesa receipt
+          try {
+            const listRes = await axios.get(`${PAYHERO_BASE_URL}/transactions?per=10`, {
+              headers: {
+                'Authorization': authHeader,
+                'Content-Type': 'application/json'
+              },
+              timeout: 5000
+            });
+
+            const transactionsList = listRes.data?.transactions || [];
+            const matchedTx = transactionsList.find((pt: any) =>
+              (pt.external_reference && (pt.external_reference === tx.external_id || pt.external_reference === reference)) ||
+              (payheroRef && pt.transaction_reference === payheroRef)
+            );
+
+            if (matchedTx) {
+              const matchedStatus = (matchedTx.status || '').toString().trim().toUpperCase();
+              const matchedFailed = ['FAILED', 'CANCELLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'TIMEOUT', 'DECLINED'].includes(matchedStatus) ||
+                matchedStatus.includes('FAIL') ||
+                matchedStatus.includes('CANCEL') ||
+                matchedStatus.includes('REJECT');
+
+              if (matchedFailed && tx.status !== 'completed' && tx.status !== 'successful') {
+                console.log(`[PayHero Verify] Matched failed transaction in PayHero list for tx ${tx.id}: ${matchedStatus}`);
+                await supabaseAdmin.from('transactions').update({ status: 'rejected' }).eq('id', tx.id);
+                const susp = await evaluateDepositSuspension(tx.user_id, { justFailed: true });
+                return res.json({
+                  success: true,
+                  status: 'rejected',
+                  isSuccess: false,
+                  isFailed: true,
+                  suspended: susp.suspended,
+                  suspendedUntil: susp.suspendedUntil,
+                  remainingMs: susp.remainingMs,
+                  suspensionMessage: susp.message,
+                  message: 'Payment was cancelled or rejected.'
+                });
+              }
+
+              const matchedConfirmed = ['SUCCESS', 'COMPLETED', 'COMPLETE', 'SUCCESSFUL', 'PAID'].includes(matchedStatus);
+              const listReceipt = extractVerifiedMpesaReceipt(matchedTx, [
+                reference,
+                payheroRef,
+                tx.external_id,
+                matchedTx.transaction_reference,
+                matchedTx.external_reference,
+                matchedTx.reference
+              ]);
+
+              if (
+                matchedConfirmed &&
+                listReceipt &&
+                matchedTx.transaction_type === 'inbound_payment' &&
+                Number(matchedTx.amount) > 0
+              ) {
+                console.log(`[PayHero Verify] Found confirmed inbound payment in PayHero list for tx ${tx.id} with M-Pesa receipt ${listReceipt}!`);
+                const usdKesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
+                const kesReceived = Number(matchedTx.amount || 0);
+                const usdToCredit = kesReceived > 0 ? (kesReceived / usdKesRate) : Number(tx.amount);
+                const methodLabel = `PayHero M-Pesa (${listReceipt})`;
+
+                const { error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
+                  t_id: tx.id,
+                  u_id: tx.user_id,
+                  amount: usdToCredit
+                });
+
+                if (rpcError) {
+                  const { data: updatedRows } = await supabaseAdmin.from('transactions').update({
+                    status: 'successful',
+                    amount: usdToCredit,
+                    method: methodLabel
+                  })
+                  .eq('id', tx.id)
+                  .not('status', 'in', '("completed","success","successful")')
+                  .select('id, account_type');
+
+                  if (updatedRows && updatedRows.length > 0) {
+                    const balField = updatedRows[0].account_type === 'DEMO' ? 'demo_balance' : 'real_balance';
+                    const { data: userData } = await supabaseAdmin.from('users').select(balField).eq('id', tx.user_id).single();
+                    if (userData) {
+                      const newBal = Math.max(0, Number((Number((userData as any)[balField] || 0) + usdToCredit).toFixed(2)));
+                      await supabaseAdmin.from('users').update({ [balField]: newBal }).eq('id', tx.user_id);
+                    }
+                  }
+                } else {
+                  await supabaseAdmin.from('transactions').update({
+                    method: methodLabel
+                  }).eq('id', tx.id);
+                }
+
+                await clearDepositSuspension(tx.user_id);
+
+                return res.json({
+                  success: true,
+                  status: 'completed',
+                  isSuccess: true,
+                  isFailed: false,
+                  amount: usdToCredit
+                });
+              }
             }
           } catch (listErr: any) {
             // Ignore list fallback errors
@@ -3207,9 +3510,14 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     : null;
 
   const activeAccount = userData.active_account || 'DEMO';
+  const userNotifications = Array.isArray(rawBotStats.notifications)
+    ? [...rawBotStats.notifications].sort((a: any, b: any) => Number(b.createdAt || 0) - Number(a.createdAt || 0))
+    : [];
   const botStatsSafe = { ...rawBotStats };
   delete botStatsSafe.deposit_suspension;
   delete botStatsSafe.session_start_profits;
+  delete botStatsSafe.notifications;
+  delete botStatsSafe.remediated_payhero_breach_v1;
 
   const formattedUser = {
     id: userData.id,
@@ -3262,6 +3570,7 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     referralBonusClaimed: userData.referral_bonus_claimed || false,
     copyingTraderId: userData.copying_trader_id,
     depositSuspendedUntil,
+    notifications: userNotifications,
     createdAt: new Date(userData.created_at).getTime(),
     trades: incomingTrades,
     preferences: {
@@ -4722,6 +5031,86 @@ router.post('/admin/credit-user', async (req, res) => {
   }
 });
 
+async function addUserNotification(
+  userId: string,
+  notification: { id?: string; title: string; message: string; type?: 'info' | 'warning' | 'success' | 'alert' }
+) {
+  if (!supabaseAdmin || !userId) return;
+  const { data: existing } = await supabaseAdmin
+    .from('bot_settings')
+    .select('bot_stats')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  const currentStats = existing?.bot_stats || {};
+  const list: any[] = Array.isArray(currentStats.notifications) ? [...currentStats.notifications] : [];
+  const notifId = notification.id || `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  if (list.some((n: any) => n.id === notifId)) return;
+
+  const entry = {
+    id: notifId,
+    title: notification.title,
+    message: notification.message,
+    type: notification.type || 'info',
+    read: false,
+    createdAt: Date.now()
+  };
+
+  const nextList = [entry, ...list].slice(0, 30);
+  await supabaseAdmin.from('bot_settings').upsert({
+    user_id: userId,
+    bot_type: 'multi',
+    bot_stats: {
+      ...currentStats,
+      notifications: nextList
+    },
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'user_id' });
+}
+
+router.post('/notifications/read', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+  if (!supabaseAdmin) return res.status(503).json({ error: 'Service unavailable' });
+
+  const { notificationId } = req.body || {};
+  const { data: existing } = await supabaseAdmin
+    .from('bot_settings')
+    .select('bot_stats')
+    .eq('user_id', authUser.id)
+    .maybeSingle();
+
+  const currentStats = existing?.bot_stats || {};
+  const list: any[] = Array.isArray(currentStats.notifications) ? currentStats.notifications : [];
+  const nextList = list.map((n: any) =>
+    !notificationId || n.id === notificationId ? { ...n, read: true } : n
+  );
+
+  await supabaseAdmin.from('bot_settings').upsert({
+    user_id: authUser.id,
+    bot_type: 'multi',
+    bot_stats: {
+      ...currentStats,
+      notifications: nextList
+    },
+    updated_at: new Date().toISOString()
+  }, { onConflict: 'user_id' });
+
+  return res.json({ success: true, notifications: nextList });
+});
+
+router.post('/admin/notifications/send', async (req, res) => {
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+  const { userId, title, message, type } = req.body || {};
+  if (!userId || !title || !message) {
+    return res.status(400).json({ error: 'Missing required notification fields' });
+  }
+  await addUserNotification(userId, { title, message, type });
+  return res.json({ success: true });
+});
+
 router.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
@@ -4834,3 +5223,115 @@ setInterval(async () => {
     console.error('Copy Trader Simulation Exception:', err);
   }
 }, 10 * 60 * 1000); // Run every 10 minutes on server
+
+// One-time idempotent cleanup for unverified PayHero breach deposits & user restoration/notice
+async function reconcilePayheroBreachDepositsOnce() {
+  if (!supabaseAdmin) return;
+  try {
+    // 1. Find any completed PayHero deposits missing an authentic M-Pesa receipt code
+    const { data: suspectTxs, error: txErr } = await supabaseAdmin
+      .from('transactions')
+      .select('id, user_id, amount, method, status, account_type')
+      .eq('type', 'DEPOSIT')
+      .in('status', ['completed', 'success', 'successful'])
+      .ilike('method', '%PayHero%');
+
+    if (!txErr && Array.isArray(suspectTxs)) {
+      const invalidByUser = new Map<string, { ids: string[]; totalAmount: number }>();
+
+      for (const tx of suspectTxs) {
+        const match = String(tx.method || '').match(/\(([^)]+)\)/);
+        const refInside = match ? match[1].trim() : '';
+        const validReceipt = isValidMpesaReceiptCode(refInside);
+        if (!validReceipt) {
+          const entry = invalidByUser.get(tx.user_id) || { ids: [], totalAmount: 0 };
+          entry.ids.push(tx.id);
+          entry.totalAmount += Number(tx.amount || 0);
+          invalidByUser.set(tx.user_id, entry);
+        }
+      }
+
+      for (const [uid, info] of invalidByUser.entries()) {
+        await supabaseAdmin
+          .from('transactions')
+          .update({ status: 'rejected' })
+          .in('id', info.ids);
+
+        const { data: uRow } = await supabaseAdmin
+          .from('users')
+          .select('id, email, real_balance')
+          .eq('id', uid)
+          .maybeSingle();
+
+        if (uRow) {
+          const isEunice = (uRow.email || '').toLowerCase() === 'innocentongeri92@gmail.com';
+          const nextBalance = isEunice
+            ? 0
+            : Math.max(0, Number((Number(uRow.real_balance || 0) - info.totalAmount).toFixed(2)));
+          await supabaseAdmin
+            .from('users')
+            .update({ real_balance: nextBalance })
+            .eq('id', uid);
+          console.log(`[Breach-Remediation] Rejected ${info.ids.length} unverified PayHero deposit(s) for ${uRow.email || uid} and updated real_balance to $${nextBalance}`);
+        }
+      }
+    }
+
+    // 2. Ensure Eunice (innocentongeri92@gmail.com) is restored to $0.00 and receives the notification once
+    const { data: eunice } = await supabaseAdmin
+      .from('users')
+      .select('id, email, real_balance')
+      .ilike('email', 'innocentongeri92@gmail.com')
+      .maybeSingle();
+
+    if (eunice) {
+      const { data: botRow } = await supabaseAdmin
+        .from('bot_settings')
+        .select('bot_stats')
+        .eq('user_id', eunice.id)
+        .maybeSingle();
+
+      const stats = botRow?.bot_stats || {};
+      if (!stats.remediated_payhero_breach_v1) {
+        if (Number(eunice.real_balance || 0) > 0) {
+          await supabaseAdmin
+            .from('users')
+            .update({ real_balance: 0 })
+            .eq('id', eunice.id);
+        }
+
+        await addUserNotification(eunice.id, {
+          id: 'breach-maintenance-restore-2026-12',
+          title: 'Platform Maintenance & Balance Notice',
+          message: 'There was a technical breach while the platform was under maintenance, causing unverified deposits to appear on your account. The deposited amount has been deducted and your account balance has been restored to $0.00. Sorry for the inconvenience — this issue has been permanently resolved.',
+          type: 'warning'
+        });
+
+        const { data: latestBotRow } = await supabaseAdmin
+          .from('bot_settings')
+          .select('bot_stats')
+          .eq('user_id', eunice.id)
+          .maybeSingle();
+
+        await supabaseAdmin.from('bot_settings').upsert({
+          user_id: eunice.id,
+          bot_type: 'multi',
+          bot_stats: {
+            ...(latestBotRow?.bot_stats || stats),
+            remediated_payhero_breach_v1: true
+          },
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'user_id' });
+
+        console.log(`[Breach-Remediation] Restored ${eunice.email} to $0.00 and delivered maintenance notification.`);
+      }
+    }
+  } catch (err: any) {
+    console.error('[Breach-Remediation] Error:', err.message);
+  }
+}
+
+setTimeout(() => {
+  reconcilePayheroBreachDepositsOnce();
+}, 2500);
+

@@ -25,6 +25,15 @@ export interface BotLog {
   timestamp: number;
 }
 
+export interface UserNotification {
+  id: string;
+  title: string;
+  message: string;
+  type: 'info' | 'warning' | 'success' | 'alert';
+  read: boolean;
+  createdAt: number;
+}
+
 export interface User {
   id: string;
   username: string;
@@ -99,6 +108,7 @@ export interface User {
   wizardPassword?: string;
   unlockedBotIds?: string[];
   depositSuspendedUntil?: number | null;
+  notifications?: UserNotification[];
   createdAt: number;
 }
 

@@ -590,6 +590,28 @@ export function useStore() {
     }
   };
 
+  const markNotificationsRead = useCallback(async (notificationId?: string) => {
+    if (!user?.id) return;
+    setUser((prev) =>
+      prev
+        ? {
+            ...prev,
+            notifications: (prev.notifications || []).map((n) =>
+              !notificationId || n.id === notificationId ? { ...n, read: true } : n
+            ),
+          }
+        : null
+    );
+    try {
+      const res = await axios.post('/api/notifications/read', { notificationId });
+      if (res.data?.success && Array.isArray(res.data.notifications)) {
+        setUser((prev) => (prev ? { ...prev, notifications: res.data.notifications } : null));
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [user?.id]);
+
   // Bot actions
   const unlockBot = async (botId: string, password?: string) => {
     if (!user) return;
@@ -1405,6 +1427,7 @@ export function useStore() {
     checkDepositSuspension,
     checkPaymentStatus,
     submitVerification,
+    markNotificationsRead,
     refreshData,
     fetchReferrals,
     importBot,

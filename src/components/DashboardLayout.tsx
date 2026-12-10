@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { 
   LayoutDashboard, 
@@ -17,7 +17,10 @@ import {
   ShieldCheck,
   Wallet,
   ChevronRight,
-  Search
+  Search,
+  AlertTriangle,
+  CheckCircle2,
+  Info
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { cn } from '../lib/utils';
@@ -30,9 +33,29 @@ interface DashboardLayoutProps {
 export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-  const { user, logout, switchAccount, isDarkMode, setIsDarkMode } = useStore();
+  const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const notificationsRef = useRef<HTMLDivElement>(null);
+  const { user, logout, switchAccount, isDarkMode, setIsDarkMode, markNotificationsRead } = useStore();
   const location = useLocation();
   const navigate = useNavigate();
+
+  const notifications = user?.notifications || [];
+  const unreadCount = notifications.filter((n) => !n.read).length;
+
+  useEffect(() => {
+    setIsNotificationsOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!isNotificationsOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (notificationsRef.current && !notificationsRef.current.contains(e.target as Node)) {
+        setIsNotificationsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isNotificationsOpen]);
 
   const isAdmin = user?.role === 'admin';
 
@@ -225,7 +248,104 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
               </p>
             </div>
 
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 relative" ref={notificationsRef}>
+              <button
+                type="button"
+                aria-label="Notifications"
+                onClick={() => setIsNotificationsOpen((prev) => !prev)}
+                className={cn(
+                  "relative w-8 h-8 sm:w-9 sm:h-9 rounded-full flex items-center justify-center border transition-colors shrink-0",
+                  unreadCount > 0
+                    ? "bg-amber-500/10 border-amber-500/30 text-amber-500 hover:bg-amber-500/20"
+                    : "bg-primary/10 border-primary/20 text-primary hover:bg-primary/20"
+                )}
+              >
+                <Bell size={17} />
+                {unreadCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center shadow-sm leading-none">
+                    {unreadCount > 9 ? '9+' : unreadCount}
+                  </span>
+                )}
+              </button>
+
+              {isNotificationsOpen && (
+                <div className="fixed sm:absolute right-2 sm:right-0 top-16 sm:top-12 w-[calc(100vw-1rem)] sm:w-96 max-h-[75vh] flex flex-col bg-card border border-border rounded-2xl shadow-2xl z-[120] overflow-hidden">
+                  <div className="flex items-center justify-between px-4 py-3 border-b border-border bg-muted/30">
+                    <div className="flex items-center gap-2">
+                      <Bell size={15} className="text-primary" />
+                      <span className="text-xs font-bold uppercase tracking-wider text-foreground">
+                        Notifications {unreadCount > 0 ? `(${unreadCount})` : ''}
+                      </span>
+                    </div>
+                    {unreadCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => markNotificationsRead()}
+                        className="text-[11px] font-bold text-primary hover:underline"
+                      >
+                        Mark all read
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="overflow-y-auto divide-y divide-border">
+                    {notifications.length === 0 ? (
+                      <div className="py-10 px-4 text-center">
+                        <Bell size={28} className="mx-auto mb-2 text-muted-foreground/50" />
+                        <p className="text-xs font-semibold text-muted-foreground">No notifications yet</p>
+                      </div>
+                    ) : (
+                      notifications.map((notif) => (
+                        <button
+                          key={notif.id}
+                          type="button"
+                          onClick={() => {
+                            if (!notif.read) markNotificationsRead(notif.id);
+                          }}
+                          className={cn(
+                            "w-full text-left px-4 py-3.5 transition-colors flex gap-3 items-start hover:bg-muted/40",
+                            !notif.read && "bg-amber-500/5"
+                          )}
+                        >
+                          <div
+                            className={cn(
+                              "w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5",
+                              notif.type === 'warning' || notif.type === 'alert'
+                                ? "bg-amber-500/15 text-amber-500"
+                                : notif.type === 'success'
+                                ? "bg-emerald-500/15 text-emerald-500"
+                                : "bg-primary/15 text-primary"
+                            )}
+                          >
+                            {notif.type === 'warning' || notif.type === 'alert' ? (
+                              <AlertTriangle size={16} />
+                            ) : notif.type === 'success' ? (
+                              <CheckCircle2 size={16} />
+                            ) : (
+                              <Info size={16} />
+                            )}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-2">
+                              <p className="text-xs font-bold text-foreground truncate">{notif.title}</p>
+                              {!notif.read && (
+                                <span className="w-2 h-2 rounded-full bg-red-500 shrink-0" />
+                              )}
+                            </div>
+                            <p className="text-xs text-muted-foreground mt-1 leading-relaxed break-words">
+                              {notif.message}
+                            </p>
+                            <p className="text-[10px] text-muted-foreground/70 mt-1.5">
+                              {new Date(notif.createdAt).toLocaleString()}
+                            </p>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+
               <Link to="/profile" className="w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-primary/10 flex items-center justify-center border border-primary/20 shrink-0">
                 <UserIcon size={18} className="text-primary" />
               </Link>
