@@ -83,6 +83,7 @@ export function useStore() {
   const botSessionStartProfits = useRef<Record<string, number>>({});
   const lastNotifReadAtRef = useRef<number>(0);
   const readNotifGuardRef = useRef<Set<string>>(new Set());
+  const lastBalanceMutationAtRef = useRef<number>(0);
 
   useEffect(() => {
     userRef.current = user;
@@ -209,6 +210,7 @@ export function useStore() {
       }
     );
     const isStalePoll = typeof requestStartedAt === 'number' && requestStartedAt < lastNotifReadAtRef.current;
+    const isStaleBalancePoll = typeof requestStartedAt === 'number' && requestStartedAt < lastBalanceMutationAtRef.current;
     const mergedNotifs = rawNotifs.map((n: any) => {
       if (n?.id && (isStalePoll || readNotifGuardRef.current.has(String(n.id)))) {
         if (n.read && !isStalePoll) {
@@ -219,10 +221,12 @@ export function useStore() {
       return n;
     });
 
-    setUser({
+    setUser((prev) => ({
       ...cleanUser,
+      realBalance: isStaleBalancePoll && prev ? prev.realBalance : cleanUser.realBalance,
+      demoBalance: isStaleBalancePoll && prev ? prev.demoBalance : cleanUser.demoBalance,
       notifications: mergedNotifs,
-    } as User);
+    } as User));
   }, []);
 
   // Sync chart preferences back to server for authenticated users
@@ -404,6 +408,7 @@ export function useStore() {
     try {
       const res = await axios.post('/api/trades/close', { tradeId });
       if (res.data?.success) {
+        lastBalanceMutationAtRef.current = Date.now();
         const profit = Number(res.data.profit || 0);
         const newBalance = Math.max(0, Number(res.data.newBalance ?? 0));
         setUser((prev) => {
@@ -945,6 +950,7 @@ export function useStore() {
         source: created.source,
       };
 
+      lastBalanceMutationAtRef.current = Date.now();
       setUser((prev) => {
         if (!prev) return null;
         return {
@@ -996,6 +1002,7 @@ export function useStore() {
         );
 
         if (response.status === 200 && response.data?.success) {
+          lastBalanceMutationAtRef.current = Date.now();
           const { newBalance: serverBalance, transaction: insertedTrans } = response.data;
           const mappedTx = insertedTrans
             ? mapTransaction(insertedTrans)

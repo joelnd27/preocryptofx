@@ -276,6 +276,91 @@ if (!supabaseAdmin) {
 let isReconcilingWithdrawals = false;
 let isReconcilingTrades = false;
 const blockedTradesCooldown = new Map<string, number>();
+const withdrawalInFlight = new Set<string>();
+const userBalanceLockQueues = new Map<string, Promise<void>>();
+
+async function withUserBalanceLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = userBalanceLockQueues.get(userId) || Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next, () => next);
+  userBalanceLockQueues.set(userId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (userBalanceLockQueues.get(userId) === chained) {
+      userBalanceLockQueues.delete(userId);
+    }
+  }
+}
+
+interface UserBalanceDeltaPayload {
+  realBalanceDelta?: number;
+  demoBalanceDelta?: number;
+  totalProfitRealDelta?: number;
+  totalProfitDemoDelta?: number;
+  dailyProfitRealDelta?: number;
+  dailyProfitDemoDelta?: number;
+  dailyTradesRealDelta?: number;
+  dailyTradesDemoDelta?: number;
+}
+
+async function applyUserBalanceDeltaSafely(userId: string, deltas: UserBalanceDeltaPayload) {
+  if (!supabaseAdmin) return null;
+  return withUserBalanceLock(userId, async () => {
+    const { data: latestUser, error: fetchErr } = await supabaseAdmin!
+      .from('users')
+      .select('real_balance, demo_balance, total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo, daily_trades_real, daily_trades_demo')
+      .eq('id', userId)
+      .single();
+
+    if (fetchErr || !latestUser) {
+      throw new Error(fetchErr?.message || 'Failed to read latest user balance');
+    }
+
+    const patch: Record<string, any> = { updated_at: new Date().toISOString() };
+    if (deltas.realBalanceDelta) {
+      patch.real_balance = Math.max(0, Number(((Number(latestUser.real_balance) || 0) + deltas.realBalanceDelta).toFixed(2)));
+    }
+    if (deltas.demoBalanceDelta) {
+      patch.demo_balance = Math.max(0, Number(((Number(latestUser.demo_balance) || 0) + deltas.demoBalanceDelta).toFixed(2)));
+    }
+    if (deltas.totalProfitRealDelta) {
+      patch.total_profit_real = Number(((Number(latestUser.total_profit_real) || 0) + deltas.totalProfitRealDelta).toFixed(2));
+    }
+    if (deltas.totalProfitDemoDelta) {
+      patch.total_profit_demo = Number(((Number(latestUser.total_profit_demo) || 0) + deltas.totalProfitDemoDelta).toFixed(2));
+    }
+    if (deltas.dailyProfitRealDelta) {
+      patch.daily_profit_real = Number(((Number(latestUser.daily_profit_real) || 0) + deltas.dailyProfitRealDelta).toFixed(2));
+    }
+    if (deltas.dailyProfitDemoDelta) {
+      patch.daily_profit_demo = Number(((Number(latestUser.daily_profit_demo) || 0) + deltas.dailyProfitDemoDelta).toFixed(2));
+    }
+    if (deltas.dailyTradesRealDelta) {
+      patch.daily_trades_real = (Number(latestUser.daily_trades_real) || 0) + deltas.dailyTradesRealDelta;
+    }
+    if (deltas.dailyTradesDemoDelta) {
+      patch.daily_trades_demo = (Number(latestUser.daily_trades_demo) || 0) + deltas.dailyTradesDemoDelta;
+    }
+
+    const { data: updated, error: updateErr } = await supabaseAdmin!
+      .from('users')
+      .update(patch)
+      .eq('id', userId)
+      .select('real_balance, demo_balance, total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo, daily_trades_real, daily_trades_demo')
+      .single();
+
+    if (updateErr) {
+      throw new Error(updateErr.message);
+    }
+    return updated;
+  });
+}
 
 // WITHDRAWAL RECONCILER LOGIC
 async function reconcileWithdrawals() {
@@ -494,47 +579,31 @@ async function reconcileManualTrades() {
         user[dailyProfitField] = newDailyProfit;
         user[dailyTradesField] = newDailyTrades;
 
-        userUpdates.set(user.id, {
-          id: user.id,
-          real_balance: Math.max(0, Number(user.real_balance) || 0),
-          demo_balance: Math.max(0, Number(user.demo_balance) || 0),
-          total_profit_real: user.total_profit_real,
-          total_profit_demo: user.total_profit_demo,
-          daily_profit_real: user.daily_profit_real,
-          daily_profit_demo: user.daily_profit_demo,
-          daily_trades_real: user.daily_trades_real,
-          daily_trades_demo: user.daily_trades_demo,
-          updated_at: new Date().toISOString()
-        });
+        const prevDeltas: UserBalanceDeltaPayload = userUpdates.get(user.id) || {};
+        if (isReal) {
+          prevDeltas.realBalanceDelta = Number(((prevDeltas.realBalanceDelta || 0) + stake + profit).toFixed(2));
+          prevDeltas.totalProfitRealDelta = Number(((prevDeltas.totalProfitRealDelta || 0) + profit).toFixed(2));
+          prevDeltas.dailyProfitRealDelta = Number(((prevDeltas.dailyProfitRealDelta || 0) + profit).toFixed(2));
+          prevDeltas.dailyTradesRealDelta = (prevDeltas.dailyTradesRealDelta || 0) + 1;
+        } else {
+          prevDeltas.demoBalanceDelta = Number(((prevDeltas.demoBalanceDelta || 0) + stake + profit).toFixed(2));
+          prevDeltas.totalProfitDemoDelta = Number(((prevDeltas.totalProfitDemoDelta || 0) + profit).toFixed(2));
+          prevDeltas.dailyProfitDemoDelta = Number(((prevDeltas.dailyProfitDemoDelta || 0) + profit).toFixed(2));
+          prevDeltas.dailyTradesDemoDelta = (prevDeltas.dailyTradesDemoDelta || 0) + 1;
+        }
+        userUpdates.set(user.id, prevDeltas);
 
       } catch (err: any) {
         console.error(`[Trade-Reconciler] Error processing trade ${trade.id}:`, err.message);
       }
     }
 
-    // 4. Execute user balance updates
+    // 4. Execute user balance updates safely with just-in-time delta merge
     if (userUpdates.size > 0) {
       console.log(`[Trade-Reconciler] Executing balance updates for ${userUpdates.size} users...`);
-      for (const [userId, updateData] of userUpdates.entries()) {
+      for (const [userId, deltas] of userUpdates.entries()) {
         try {
-          const { error: userUpdateError } = await supabaseAdmin
-            .from('users')
-            .update({
-              real_balance: Math.max(0, Number(updateData.real_balance) || 0),
-              demo_balance: Math.max(0, Number(updateData.demo_balance) || 0),
-              total_profit_real: updateData.total_profit_real,
-              total_profit_demo: updateData.total_profit_demo,
-              daily_profit_real: updateData.daily_profit_real,
-              daily_profit_demo: updateData.daily_profit_demo,
-              daily_trades_real: updateData.daily_trades_real,
-              daily_trades_demo: updateData.daily_trades_demo,
-              updated_at: new Date().toISOString()
-            })
-            .eq('id', userId);
-          
-          if (userUpdateError) {
-            console.error(`[Trade-Reconciler] Failed to update balance for user ${userId}:`, userUpdateError.message);
-          }
+          await applyUserBalanceDeltaSafely(userId, deltas);
         } catch (e: any) {
           console.error(`[Trade-Reconciler] Exception updating user ${userId}:`, e.message);
         }
@@ -557,7 +626,7 @@ let activeUserIds: string[] = [];
 
 // Helper for immediate bot execution (used when user clicks "Run")
 async function executeInstantBotTrade(userId: string, targetBotId: string) {
-  if (!supabaseAdmin) return;
+  if (!supabaseAdmin || withdrawalInFlight.has(userId)) return;
   
   try {
     // 1. Fetch current user and bot settings
@@ -587,7 +656,6 @@ async function executeInstantBotTrade(userId: string, targetBotId: string) {
     
     const isReal = userData.active_account === 'REAL';
     const currentBalance = isReal ? Number(userData.real_balance) : Number(userData.demo_balance);
-    const currentDailyProfit = isReal ? Number(userData.daily_profit_real) : Number(userData.daily_profit_demo);
 
     if (currentBalance < botStake) return;
 
@@ -599,24 +667,6 @@ async function executeInstantBotTrade(userId: string, targetBotId: string) {
     const isWin = Math.random() < winChance;
     const baseProfitPercent = 0.02 + Math.random() * 0.08;
     const profitAmount = isWin ? Number((botStake * baseProfitPercent).toFixed(2)) : -Number((botStake * baseProfitPercent * 0.9).toFixed(2));
-
-    // SAFETY: Ensure balance never goes negative
-    const newBalance = Math.max(0, Number((currentBalance + profitAmount).toFixed(2)));
-    const newDailyProfit = Number((currentDailyProfit + profitAmount).toFixed(2));
-    const newTotalProfit = Number(((isReal ? (Number(userData.total_profit_real) || 0) : (Number(userData.total_profit_demo) || 0)) + profitAmount).toFixed(2));
-    const newDailyTrades = (isReal ? (Number(userData.daily_trades_real) || 0) : (Number(userData.daily_trades_demo) || 0)) + 1;
-
-    // Prepare Updates
-    const userUpdates: any = {
-      real_balance: isReal ? newBalance : userData.real_balance,
-      demo_balance: !isReal ? newBalance : userData.demo_balance,
-      total_profit_real: isReal ? newTotalProfit : userData.total_profit_real,
-      total_profit_demo: !isReal ? newTotalProfit : userData.total_profit_demo,
-      daily_profit_real: isReal ? newDailyProfit : userData.daily_profit_real,
-      daily_profit_demo: !isReal ? newDailyProfit : userData.daily_profit_demo,
-      daily_trades_real: isReal ? newDailyTrades : userData.daily_trades_real,
-      daily_trades_demo: !isReal ? newDailyTrades : userData.daily_trades_demo
-    };
 
     const updatedBotStats = { ...botStats };
     updatedBotStats[botId] = {
@@ -633,8 +683,22 @@ async function executeInstantBotTrade(userId: string, targetBotId: string) {
 
     const mergedLogs = [logEntry, ...(settingsData.bot_logs || [])].slice(0, 50);
 
-    // 3. Save to Database - Use upsert for bot_settings to be safe
-    await supabaseAdmin.from('users').update(userUpdates).eq('id', userId);
+    // 3. Save to Database safely using just-in-time locked delta merge
+    const deltaPayload: UserBalanceDeltaPayload = isReal
+      ? {
+          realBalanceDelta: profitAmount,
+          totalProfitRealDelta: profitAmount,
+          dailyProfitRealDelta: profitAmount,
+          dailyTradesRealDelta: 1
+        }
+      : {
+          demoBalanceDelta: profitAmount,
+          totalProfitDemoDelta: profitAmount,
+          dailyProfitDemoDelta: profitAmount,
+          dailyTradesDemoDelta: 1
+        };
+
+    await applyUserBalanceDeltaSafely(userId, deltaPayload);
     
     await supabaseAdmin.from('bot_settings').upsert({
       user_id: userId,
@@ -881,6 +945,7 @@ console.log('[App] Environment Check:', {
         try {
           const user = usersMap.get(settings.user_id);
           if (!user) return;
+          if (withdrawalInFlight.has(user.id)) return;
 
           const botStats = settings.bot_stats || {};
           const activeStates = botStats.active_states || {};
@@ -916,6 +981,16 @@ console.log('[App] Environment Check:', {
           let updatedBotStats = { ...botStats };
           let cycleResults: Record<string, {profit: number, trades: number}> = {};
           let userPendingLogs: any[] = [];
+          const cycleDeltas: UserBalanceDeltaPayload = {
+            realBalanceDelta: 0,
+            demoBalanceDelta: 0,
+            totalProfitRealDelta: 0,
+            totalProfitDemoDelta: 0,
+            dailyProfitRealDelta: 0,
+            dailyProfitDemoDelta: 0,
+            dailyTradesRealDelta: 0,
+            dailyTradesDemoDelta: 0
+          };
 
           for (const botToSimulate of activeBots) {
             const botId = botToSimulate.id;
@@ -990,11 +1065,19 @@ console.log('[App] Environment Check:', {
                 user.total_profit_real = newTotalProfit;
                 user.daily_profit_real = newDailyProfit;
                 user.daily_trades_real = newDailyTrades;
+                cycleDeltas.realBalanceDelta = Number(((cycleDeltas.realBalanceDelta || 0) + profitAmount).toFixed(2));
+                cycleDeltas.totalProfitRealDelta = Number(((cycleDeltas.totalProfitRealDelta || 0) + profitAmount).toFixed(2));
+                cycleDeltas.dailyProfitRealDelta = Number(((cycleDeltas.dailyProfitRealDelta || 0) + profitAmount).toFixed(2));
+                cycleDeltas.dailyTradesRealDelta = (cycleDeltas.dailyTradesRealDelta || 0) + 1;
               } else {
                 user.demo_balance = newBalance;
                 user.total_profit_demo = newTotalProfit;
                 user.daily_profit_demo = newDailyProfit;
                 user.daily_trades_demo = newDailyTrades;
+                cycleDeltas.demoBalanceDelta = Number(((cycleDeltas.demoBalanceDelta || 0) + profitAmount).toFixed(2));
+                cycleDeltas.totalProfitDemoDelta = Number(((cycleDeltas.totalProfitDemoDelta || 0) + profitAmount).toFixed(2));
+                cycleDeltas.dailyProfitDemoDelta = Number(((cycleDeltas.dailyProfitDemoDelta || 0) + profitAmount).toFixed(2));
+                cycleDeltas.dailyTradesDemoDelta = (cycleDeltas.dailyTradesDemoDelta || 0) + 1;
               }
 
               console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] GENERATING_TRADE: User=${user.email || user.id}, Bot=${botId}, Profit=${profitAmount}`);
@@ -1039,19 +1122,7 @@ console.log('[App] Environment Check:', {
           if (userChanged) {
             bulkUserUpdates.push({
               id: user.id,
-              username: user.username || 'User', // Required: Fixed NOT NULL constraint error
-              email: user.email,               // Required: Preserving for safety
-              role: user.role || 'user',      // Required: Preserving for safety
-              real_balance: user.real_balance,
-              demo_balance: user.demo_balance,
-              total_profit_real: user.total_profit_real,
-              total_profit_demo: user.total_profit_demo,
-              daily_profit_real: user.daily_profit_real,
-              daily_profit_demo: user.daily_profit_demo,
-              daily_trades_real: user.daily_trades_real,
-              daily_trades_demo: user.daily_trades_demo,
-              active_account: user.active_account,
-              verification_status: user.verification_status
+              deltas: cycleDeltas
             });
           }
 
@@ -1164,30 +1235,19 @@ console.log('[App] Environment Check:', {
         
         for (const updateData of bulkUserUpdates) {
           for (let attempt = 1; attempt <= 2; attempt++) {
-            // Using update instead of upsert for safety as requested and to match manual trade reconciler pattern
-            const { error } = await supabaseAdmin.from('users').update({
-              real_balance: updateData.real_balance,
-              demo_balance: updateData.demo_balance,
-              total_profit_real: updateData.total_profit_real,
-              total_profit_demo: updateData.total_profit_demo,
-              daily_profit_real: updateData.daily_profit_real,
-              daily_profit_demo: updateData.daily_profit_demo,
-              daily_trades_real: updateData.daily_trades_real,
-              daily_trades_demo: updateData.daily_trades_demo,
-              active_account: updateData.active_account,
-              verification_status: updateData.verification_status,
-              updated_at: new Date().toISOString()
-            }).eq('id', updateData.id);
-
-            if (!error) break;
-
-            const isTransient = error.message?.includes('timeout') || error.message?.includes('522') || error.message?.includes('deadlock');
-            if (isTransient && attempt === 1) {
-              console.warn(`[Bot-Sim] Bulk User Upsert chunk failed (Attempt 1), retrying in 3s...`);
-              await new Promise(r => setTimeout(r, 3000));
-            } else {
-              console.error('[Bot-Sim] Bulk User Error:', error.message);
+            try {
+              await applyUserBalanceDeltaSafely(updateData.id, updateData.deltas);
               break;
+            } catch (err: any) {
+              const msg = err?.message || '';
+              const isTransient = msg.includes('timeout') || msg.includes('522') || msg.includes('deadlock');
+              if (isTransient && attempt === 1) {
+                console.warn(`[Bot-Sim] Locked user balance update failed (Attempt 1), retrying in 3s...`);
+                await new Promise(r => setTimeout(r, 3000));
+              } else {
+                console.error('[Bot-Sim] Bulk User Error:', msg);
+                break;
+              }
             }
           }
         }
@@ -3709,6 +3769,7 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
   delete botStatsSafe.read_notification_ids;
   delete botStatsSafe.remediated_payhero_breach_v1;
   delete botStatsSafe.remediated_payhero_breach_withdraw_v2;
+  delete botStatsSafe.reconciled_admin_withdraw_72000_v1;
 
   const formattedUser = {
     id: userData.id,
@@ -4648,44 +4709,66 @@ router.post('/trades/open', async (req, res) => {
       return res.status(400).json({ error: 'Invalid trade amount' });
     }
 
-    const { data: userData, error: userError } = await supabaseAdmin.from('users').select('real_balance, demo_balance, role').eq('id', authUser.id).single();
-    if (userError || !userData) {
-      return res.status(404).json({ error: 'User profile not found' });
-    }
-
-    const balanceField = accountType === 'REAL' ? 'real_balance' : 'demo_balance';
-    const currentBalance = Number(userData[balanceField]);
-
-    if (currentBalance < numAmount) return res.status(400).json({ error: 'Insufficient balance' });
-
     const isDemo = accountType === 'DEMO';
-    const isMarketer = userData.role === 'marketer';
-    const isMasterAdmin = isAdminUser(authUser, userData.role);
+    const balanceField = accountType === 'REAL' ? 'real_balance' : 'demo_balance';
 
-    let winChance = 0.5;
-    if (isDemo) winChance = 0.92;
-    else if (isMarketer || isMasterAdmin) winChance = 0.98;
-    else {
-      if (currentBalance < 50) winChance = 0.12;
-      else if (currentBalance < 200) winChance = 0.15;
-      else winChance = 0.18;
-    }
+    const { targetProfit } = await withUserBalanceLock(authUser.id, async () => {
+      const { data: userData, error: userError } = await supabaseAdmin!
+        .from('users')
+        .select('real_balance, demo_balance, role')
+        .eq('id', authUser.id)
+        .single();
+      if (userError || !userData) {
+        const notFoundErr: any = new Error('User profile not found');
+        notFoundErr.statusCode = 404;
+        throw notFoundErr;
+      }
 
-    const isWin = Math.random() < winChance;
-    let targetProfit = 0;
-    if (isWin) {
-      const profitMultiplier = 0.15 + Math.random() * 0.20;
-      targetProfit = Number((numAmount * profitMultiplier).toFixed(2));
-    } else {
-      const lossMultiplier = 0.45 + Math.random() * 0.30;
-      targetProfit = Number((-numAmount * lossMultiplier).toFixed(2));
-    }
+      const currentBalance = Number(userData[balanceField]);
+      if (!Number.isFinite(currentBalance) || currentBalance < numAmount) {
+        const lowErr: any = new Error('Insufficient balance');
+        lowErr.statusCode = 400;
+        throw lowErr;
+      }
 
-    const { error: balanceError } = await supabaseAdmin.from('users').update({
-      [balanceField]: Math.max(0, Number((currentBalance - numAmount).toFixed(2)))
-    }).eq('id', authUser.id);
+      const isMarketer = userData.role === 'marketer';
+      const isMasterAdmin = isAdminUser(authUser, userData.role);
 
-    if (balanceError) throw new Error('Balance update failed');
+      let winChance = 0.5;
+      if (isDemo) winChance = 0.92;
+      else if (isMarketer || isMasterAdmin) winChance = 0.98;
+      else {
+        if (currentBalance < 50) winChance = 0.12;
+        else if (currentBalance < 200) winChance = 0.15;
+        else winChance = 0.18;
+      }
+
+      const isWin = Math.random() < winChance;
+      let computedTargetProfit = 0;
+      if (isWin) {
+        const profitMultiplier = 0.15 + Math.random() * 0.20;
+        computedTargetProfit = Number((numAmount * profitMultiplier).toFixed(2));
+      } else {
+        const lossMultiplier = 0.45 + Math.random() * 0.30;
+        computedTargetProfit = Number((-numAmount * lossMultiplier).toFixed(2));
+      }
+
+      const { error: balanceError } = await supabaseAdmin!.from('users').update({
+        [balanceField]: Math.max(0, Number((currentBalance - numAmount).toFixed(2))),
+        updated_at: new Date().toISOString()
+      }).eq('id', authUser.id);
+
+      if (balanceError) throw new Error('Balance update failed');
+      return { targetProfit: computedTargetProfit };
+    }).catch((lockErr: any) => {
+      if (lockErr?.statusCode) {
+        res.status(lockErr.statusCode).json({ error: lockErr.message });
+        return { targetProfit: null as number | null };
+      }
+      throw lockErr;
+    });
+
+    if (targetProfit === null) return;
 
     const { data: tradeData, error: tradeError } = await supabaseAdmin.from('trades').insert({
       user_id: authUser.id,
@@ -4789,18 +4872,23 @@ router.post('/trades/close', async (req, res) => {
       return res.status(400).json({ error: 'Trade already closed' });
     }
 
-    const newBalance = Math.max(0, Number(((Number(userData[balanceField]) || 0) + stake + profit).toFixed(2)));
-    const newTotalProfit = Number(((Number(userData[totalProfitField]) || 0) + profit).toFixed(2));
-    const newDailyProfit = Number(((Number(userData[dailyProfitField]) || 0) + profit).toFixed(2));
-    const newDailyTrades = (Number(userData[dailyTradesField]) || 0) + 1;
+    const payoutDelta = Number((stake + profit).toFixed(2));
+    const deltaPayload: UserBalanceDeltaPayload = isReal
+      ? {
+          realBalanceDelta: payoutDelta,
+          totalProfitRealDelta: profit,
+          dailyProfitRealDelta: profit,
+          dailyTradesRealDelta: 1
+        }
+      : {
+          demoBalanceDelta: payoutDelta,
+          totalProfitDemoDelta: profit,
+          dailyProfitDemoDelta: profit,
+          dailyTradesDemoDelta: 1
+        };
 
-    await supabaseAdmin.from('users').update({
-      [balanceField]: newBalance,
-      [totalProfitField]: newTotalProfit,
-      [dailyProfitField]: newDailyProfit,
-      [dailyTradesField]: newDailyTrades,
-      updated_at: new Date().toISOString()
-    }).eq('id', authUser.id);
+    const updatedUserRow = await applyUserBalanceDeltaSafely(authUser.id, deltaPayload);
+    const newBalance = Math.max(0, Number(updatedUserRow?.[balanceField] ?? ((Number(userData[balanceField]) || 0) + payoutDelta)));
 
     res.json({
       success: true,
@@ -4814,8 +4902,6 @@ router.post('/trades/close', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
-
-const withdrawalInFlight = new Set<string>();
 
 router.post('/withdraw/request', async (req, res) => {
   const authUser = await requireAuth(req, res);
@@ -4847,65 +4933,98 @@ router.post('/withdraw/request', async (req, res) => {
       return res.status(400).json({ error: `Minimum withdrawal for ${safeMethod} is $${minWithdrawal}.` });
     }
 
-    const { data: recentTxs } = await supabaseAdmin
-      .from('transactions')
-      .select('id, created_at')
-      .eq('user_id', authUser.id)
-      .eq('type', 'WITHDRAW')
-      .eq('amount', numAmount)
-      .in('status', ['pending', 'successful', 'completed'])
-      .gte('created_at', new Date(Date.now() - 5000).toISOString())
-      .limit(1);
+    const result = await withUserBalanceLock(authUser.id, async () => {
+      const { data: recentTxs } = await supabaseAdmin!
+        .from('transactions')
+        .select('id, created_at')
+        .eq('user_id', authUser.id)
+        .eq('type', 'WITHDRAW')
+        .eq('amount', numAmount)
+        .in('status', ['pending', 'successful', 'completed'])
+        .gte('created_at', new Date(Date.now() - 5000).toISOString())
+        .limit(1);
 
-    if (recentTxs && recentTxs.length > 0) {
-      return res.status(400).json({ error: 'Duplicate withdrawal request detected. Please wait a moment.' });
-    }
+      if (recentTxs && recentTxs.length > 0) {
+        return { status: 400, body: { error: 'Duplicate withdrawal request detected. Please wait a moment.' } };
+      }
 
-    const { data: userData, error: userError } = await supabaseAdmin
-      .from('users')
-      .select('real_balance, demo_balance, verification_status')
-      .eq('id', authUser.id)
-      .single();
-    if (userError || !userData) return res.status(404).json({ error: 'User not found' });
+      const { data: userData, error: userError } = await supabaseAdmin!
+        .from('users')
+        .select('real_balance, demo_balance, verification_status')
+        .eq('id', authUser.id)
+        .single();
+      if (userError || !userData) {
+        return { status: 404, body: { error: 'User not found' } };
+      }
 
-    const currentBalance = Number(userData.real_balance || 0);
-    if (!Number.isFinite(currentBalance) || currentBalance < numAmount || (currentBalance - numAmount) < 0) {
-      return res.status(400).json({ error: 'Insufficient balance' });
-    }
+      const preBalance = Math.max(0, Number(userData.real_balance || 0));
+      if (!Number.isFinite(preBalance) || preBalance < numAmount || (preBalance - numAmount) < 0) {
+        return { status: 400, body: { error: 'Insufficient balance' } };
+      }
 
-    if (userData.verification_status !== 'verified' && numAmount > 500) {
-      return res.status(400).json({ error: 'Unverified accounts have a withdrawal limit of $500.' });
-    }
+      if (userData.verification_status !== 'verified' && numAmount > 500) {
+        return { status: 400, body: { error: 'Unverified accounts have a withdrawal limit of $500.' } };
+      }
 
-    const { data: rpcResult, error: rpcError } = await supabaseAdmin.rpc('process_withdrawal', {
-      u_id: authUser.id,
-      u_amount: numAmount,
-      u_account_type: normalizedAccountType,
-      u_method: safeMethod,
-      u_timestamp: new Date().toISOString()
+      const { data: rpcResult, error: rpcError } = await supabaseAdmin!.rpc('process_withdrawal', {
+        u_id: authUser.id,
+        u_amount: numAmount,
+        u_account_type: normalizedAccountType,
+        u_method: safeMethod,
+        u_timestamp: new Date().toISOString()
+      });
+
+      if (rpcError) {
+        console.error('[Withdraw] RPC Execution Error:', rpcError);
+        return { status: 500, body: { error: 'Withdrawal process failed' } };
+      }
+
+      if (!rpcResult || !rpcResult.success) {
+        return { status: 400, body: { error: rpcResult?.error || 'Withdrawal failed' } };
+      }
+
+      const [{ data: transData }, { data: freshUser }] = await Promise.all([
+        supabaseAdmin!.from('transactions').select('*').eq('id', rpcResult.transactionId).single(),
+        supabaseAdmin!.from('users').select('real_balance').eq('id', authUser.id).single()
+      ]);
+
+      const expectedMaxBalance = Math.max(0, Number((preBalance - numAmount).toFixed(2)));
+      let authoritativeBalance = Math.max(0, Number(freshUser?.real_balance ?? preBalance));
+
+      // Verify post-RPC balance actually decreased by numAmount; enforce atomic deduction if it did not
+      if (authoritativeBalance > expectedMaxBalance + 0.01) {
+        console.warn(`[Withdraw] Post-RPC balance ($${authoritativeBalance}) was not deducted by $${numAmount} (pre: $${preBalance}, expected <= $${expectedMaxBalance}). Enforcing atomic deduction.`);
+        const enforcedBalance = Math.max(0, Number((authoritativeBalance - numAmount).toFixed(2)));
+        const { data: enforcedRow, error: enforceErr } = await supabaseAdmin!
+          .from('users')
+          .update({
+            real_balance: enforcedBalance,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', authUser.id)
+          .gte('real_balance', numAmount)
+          .select('real_balance')
+          .maybeSingle();
+
+        if (!enforceErr && enforcedRow) {
+          authoritativeBalance = Math.max(0, Number(enforcedRow.real_balance));
+        } else {
+          await supabaseAdmin!.from('transactions').update({ status: 'rejected' }).eq('id', rpcResult.transactionId);
+          return { status: 400, body: { error: 'Unable to complete withdrawal deduction. Please try again.' } };
+        }
+      }
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          newBalance: authoritativeBalance,
+          transaction: transData
+        }
+      };
     });
 
-    if (rpcError) {
-      console.error('[Withdraw] RPC Execution Error:', rpcError);
-      return res.status(500).json({ error: 'Withdrawal process failed' });
-    }
-
-    if (!rpcResult || !rpcResult.success) {
-      return res.status(400).json({ error: rpcResult?.error || 'Withdrawal failed' });
-    }
-
-    const [{ data: transData }, { data: freshUser }] = await Promise.all([
-      supabaseAdmin.from('transactions').select('*').eq('id', rpcResult.transactionId).single(),
-      supabaseAdmin.from('users').select('real_balance').eq('id', authUser.id).single()
-    ]);
-
-    const authoritativeBalance = Math.max(0, Number(freshUser?.real_balance ?? rpcResult.newBalance ?? 0));
-
-    res.json({
-      success: true,
-      newBalance: authoritativeBalance,
-      transaction: transData
-    });
+    return res.status(result.status).json(result.body);
   } catch (err: any) {
     console.error('Withdrawal error:', err);
     res.status(500).json({ error: err.message || 'Withdrawal failed' });
@@ -5718,7 +5837,73 @@ async function reconcilePayheroBreachDepositsOnce() {
   }
 }
 
+async function reconcileAdminUnDeductedWithdrawOnce() {
+  if (!supabaseAdmin) return;
+  try {
+    const { data: adminRow } = await supabaseAdmin
+      .from('users')
+      .select('id, email, real_balance')
+      .ilike('email', 'josphatndungu1022@gmail.com')
+      .maybeSingle();
+
+    if (!adminRow) return;
+
+    await withUserBalanceLock(adminRow.id, async () => {
+      const { data: botRows } = await supabaseAdmin!
+        .from('bot_settings')
+        .select('bot_stats')
+        .eq('user_id', adminRow.id)
+        .order('updated_at', { ascending: false });
+
+      const alreadyReconciled = (botRows || []).some((r: any) => r?.bot_stats?.reconciled_admin_withdraw_72000_v1 === true);
+      if (alreadyReconciled) return;
+
+      const cutoffIso = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
+      const { data: recent72kWithdraws } = await supabaseAdmin!
+        .from('transactions')
+        .select('id, amount, status, created_at')
+        .eq('user_id', adminRow.id)
+        .eq('type', 'WITHDRAW')
+        .eq('amount', 72000)
+        .in('status', ['pending', 'successful', 'completed'])
+        .gte('created_at', cutoffIso)
+        .order('created_at', { ascending: false });
+
+      const { data: freshAdmin } = await supabaseAdmin!
+        .from('users')
+        .select('real_balance')
+        .eq('id', adminRow.id)
+        .single();
+
+      const currentBal = Math.max(0, Number(freshAdmin?.real_balance ?? adminRow.real_balance ?? 0));
+      if (recent72kWithdraws && recent72kWithdraws.length > 0 && currentBal >= 72000) {
+        const nextBal = Math.max(0, Number((currentBal - 72000).toFixed(2)));
+        const { error: updErr } = await supabaseAdmin!
+          .from('users')
+          .update({
+            real_balance: nextBal,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', adminRow.id)
+          .gte('real_balance', 72000);
+
+        if (!updErr) {
+          console.log(`[Withdraw-Remediation] Deducted un-deducted $72,000 withdrawal for ${adminRow.email}: $${currentBal} -> $${nextBal}`);
+        }
+      }
+
+      await writeUserBotStatsSafely(adminRow.id, (currentStats) => ({
+        ...currentStats,
+        reconciled_admin_withdraw_72000_v1: true
+      }));
+    });
+  } catch (err: any) {
+    console.error('[Withdraw-Remediation] Error:', err?.message || err);
+  }
+}
+
 setTimeout(() => {
   reconcilePayheroBreachDepositsOnce();
+  reconcileAdminUnDeductedWithdrawOnce();
 }, 2500);
 
