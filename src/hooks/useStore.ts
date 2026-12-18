@@ -80,10 +80,13 @@ export function useStore() {
   const serverTimeOffset = useRef<number>(0);
   const serverTimeSynced = useRef<boolean>(false);
   const hasAppliedServerPrefs = useRef<boolean>(false);
-  const botSessionStartProfits = useRef<Record<string, number>>({});
   const lastNotifReadAtRef = useRef<number>(0);
   const readNotifGuardRef = useRef<Set<string>>(new Set());
   const lastBalanceMutationAtRef = useRef<number>(0);
+  const botToggleQueueRef = useRef<Promise<any>>(Promise.resolve());
+  const inFlightBotTogglesRef = useRef<Set<string>>(new Set());
+  const lastBotMutationByBotRef = useRef<Record<string, number>>({});
+  const lastAnyBotMutationAtRef = useRef<number>(0);
 
   useEffect(() => {
     userRef.current = user;
@@ -211,6 +214,10 @@ export function useStore() {
     );
     const isStalePoll = typeof requestStartedAt === 'number' && requestStartedAt < lastNotifReadAtRef.current;
     const isStaleBalancePoll = typeof requestStartedAt === 'number' && requestStartedAt < lastBalanceMutationAtRef.current;
+    const isStaleBotPoll = !applyPrefs && (
+      inFlightBotTogglesRef.current.size > 0 ||
+      (typeof requestStartedAt === 'number' && requestStartedAt < lastAnyBotMutationAtRef.current + 2000)
+    );
     const mergedNotifs = rawNotifs.map((n: any) => {
       if (n?.id && (isStalePoll || readNotifGuardRef.current.has(String(n.id)))) {
         if (n.read && !isStalePoll) {
@@ -221,12 +228,51 @@ export function useStore() {
       return n;
     });
 
-    setUser((prev) => ({
-      ...cleanUser,
-      realBalance: isStaleBalancePoll && prev ? prev.realBalance : cleanUser.realBalance,
-      demoBalance: isStaleBalancePoll && prev ? prev.demoBalance : cleanUser.demoBalance,
-      notifications: mergedNotifs,
-    } as User));
+    setUser((prev) => {
+      if (!prev) {
+        return {
+          ...cleanUser,
+          notifications: mergedNotifs,
+        } as User;
+      }
+      if (isStaleBalancePoll) {
+        return {
+          ...cleanUser,
+          realBalance: prev.realBalance,
+          demoBalance: prev.demoBalance,
+          profit: prev.profit,
+          dailyProfit: prev.dailyProfit,
+          dailyTrades: prev.dailyTrades,
+          totalProfitReal: prev.totalProfitReal,
+          totalProfitDemo: prev.totalProfitDemo,
+          dailyProfitReal: prev.dailyProfitReal,
+          dailyProfitDemo: prev.dailyProfitDemo,
+          dailyTradesReal: prev.dailyTradesReal,
+          dailyTradesDemo: prev.dailyTradesDemo,
+          bots: prev.bots,
+          activeCustomBotIds: prev.activeCustomBotIds,
+          botConfigs: prev.botConfigs,
+          botStats: prev.botStats,
+          botLogs: prev.botLogs,
+          trades: prev.trades,
+          notifications: mergedNotifs,
+        } as User;
+      }
+      if (isStaleBotPoll) {
+        return {
+          ...cleanUser,
+          bots: prev.bots,
+          activeCustomBotIds: prev.activeCustomBotIds,
+          botConfigs: prev.botConfigs,
+          botStats: prev.botStats,
+          notifications: mergedNotifs,
+        } as User;
+      }
+      return {
+        ...cleanUser,
+        notifications: mergedNotifs,
+      } as User;
+    });
   }, []);
 
   // Sync chart preferences back to server for authenticated users
@@ -347,7 +393,7 @@ export function useStore() {
     syncInFlight.current = true;
     const requestStartedAt = Date.now();
     try {
-      const res = await axios.get('/api/account/state');
+      const res = await axios.get('/api/account/state', { timeout: 8000 });
       if (res.data?.user) {
         applyUserFromServer(res.data.user, false, requestStartedAt);
         if (res.data.justAutoVerified) {
@@ -363,7 +409,150 @@ export function useStore() {
     }
   }, [applyUserFromServer]);
 
-  // Periodic polling while logged in and visible
+  // Subscribe to real-time SSE updates (instant bot trades, stops, and manual trade settlements)
+  useEffect(() => {
+    if (!user?.id || typeof EventSource === 'undefined') return;
+
+    const es = new EventSource('/api/events', { withCredentials: true });
+
+    const handleBotUpdate = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data || '{}');
+        lastBalanceMutationAtRef.current = Date.now();
+
+        setUser((prev) => {
+          if (!prev) return prev;
+          const isReal = prev.activeAccount === 'REAL';
+          const realBal = data.realBalance !== undefined ? Math.max(0, Number(data.realBalance)) : prev.realBalance;
+          const demoBal = data.demoBalance !== undefined ? Math.max(0, Number(data.demoBalance)) : prev.demoBalance;
+          const totalProfitReal = data.totalProfitReal !== undefined ? Number(data.totalProfitReal) : prev.totalProfitReal;
+          const totalProfitDemo = data.totalProfitDemo !== undefined ? Number(data.totalProfitDemo) : prev.totalProfitDemo;
+          const dailyProfitReal = data.dailyProfitReal !== undefined ? Number(data.dailyProfitReal) : prev.dailyProfitReal;
+          const dailyProfitDemo = data.dailyProfitDemo !== undefined ? Number(data.dailyProfitDemo) : prev.dailyProfitDemo;
+          const dailyTradesReal = data.dailyTradesReal !== undefined ? Number(data.dailyTradesReal) : prev.dailyTradesReal;
+          const dailyTradesDemo = data.dailyTradesDemo !== undefined ? Number(data.dailyTradesDemo) : prev.dailyTradesDemo;
+
+          let mergedTrades = prev.trades || [];
+          if (Array.isArray(data.newTrades) && data.newTrades.length > 0) {
+            const byId = new Map<string, Trade>();
+            data.newTrades.forEach((t: Trade) => {
+              if (t?.id) byId.set(t.id, t);
+            });
+            mergedTrades.forEach((t) => {
+              if (t?.id && !byId.has(t.id)) byId.set(t.id, t);
+            });
+            mergedTrades = Array.from(byId.values())
+              .sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0))
+              .slice(0, 60);
+          }
+
+          const eventTs = Number(data.ts || 0);
+          let nextBots = prev.bots;
+          if (data.bots && typeof data.bots === 'object') {
+            nextBots = { ...prev.bots };
+            (Object.keys(data.bots) as Array<keyof User['bots']>).forEach((k) => {
+              const mutAt = lastBotMutationByBotRef.current[String(k)] || 0;
+              const lockedByClick = inFlightBotTogglesRef.current.has(String(k)) || (eventTs > 0 && eventTs < mutAt);
+              if (!lockedByClick) {
+                nextBots[k] = Boolean(data.bots[k]);
+              }
+            });
+          }
+
+          let nextActiveCustomIds = prev.activeCustomBotIds || [];
+          if (Array.isArray(data.activeCustomBotIds)) {
+            const incomingSet = new Set<string>(data.activeCustomBotIds);
+            const prevSet = new Set<string>(prev.activeCustomBotIds || []);
+            const resultSet = new Set<string>(data.activeCustomBotIds);
+            const allKnownCustom = new Set<string>([...incomingSet, ...prevSet]);
+            allKnownCustom.forEach((cid) => {
+              const mutAt = lastBotMutationByBotRef.current[cid] || 0;
+              const lockedByClick = inFlightBotTogglesRef.current.has(cid) || (eventTs > 0 && eventTs < mutAt);
+              if (lockedByClick) {
+                if (prevSet.has(cid)) resultSet.add(cid);
+                else resultSet.delete(cid);
+              }
+            });
+            nextActiveCustomIds = Array.from(resultSet);
+          }
+
+          return {
+            ...prev,
+            realBalance: realBal,
+            demoBalance: demoBal,
+            totalProfitReal,
+            totalProfitDemo,
+            dailyProfitReal,
+            dailyProfitDemo,
+            dailyTradesReal,
+            dailyTradesDemo,
+            profit: isReal ? Number(totalProfitReal ?? prev.profit) : Number(totalProfitDemo ?? prev.profit),
+            dailyProfit: isReal ? Number(dailyProfitReal ?? prev.dailyProfit) : Number(dailyProfitDemo ?? prev.dailyProfit),
+            dailyTrades: isReal ? Number(dailyTradesReal ?? prev.dailyTrades) : Number(dailyTradesDemo ?? prev.dailyTrades),
+            bots: nextBots,
+            activeCustomBotIds: nextActiveCustomIds,
+            botConfigs: data.botConfigs ? data.botConfigs : prev.botConfigs,
+            botStats: data.botStats ? data.botStats : prev.botStats,
+            botLogs: Array.isArray(data.botLogs) ? data.botLogs : prev.botLogs,
+            trades: mergedTrades,
+          };
+        });
+
+        if (Array.isArray(data.stoppedBots) && data.stoppedBots.length > 0) {
+          window.dispatchEvent(new CustomEvent('bot-stopped', { detail: data.stoppedBots }));
+        }
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+
+    const handleAccountUpdate = (event: MessageEvent) => {
+      try {
+        const data = JSON.parse(event.data || '{}');
+        lastBalanceMutationAtRef.current = Date.now();
+        setUser((prev) => {
+          if (!prev) return prev;
+          const isReal = prev.activeAccount === 'REAL';
+          const realBal = data.realBalance !== undefined ? Math.max(0, Number(data.realBalance)) : prev.realBalance;
+          const demoBal = data.demoBalance !== undefined ? Math.max(0, Number(data.demoBalance)) : prev.demoBalance;
+          const totalProfitReal = data.totalProfitReal !== undefined ? Number(data.totalProfitReal) : prev.totalProfitReal;
+          const totalProfitDemo = data.totalProfitDemo !== undefined ? Number(data.totalProfitDemo) : prev.totalProfitDemo;
+          const dailyProfitReal = data.dailyProfitReal !== undefined ? Number(data.dailyProfitReal) : prev.dailyProfitReal;
+          const dailyProfitDemo = data.dailyProfitDemo !== undefined ? Number(data.dailyProfitDemo) : prev.dailyProfitDemo;
+          const dailyTradesReal = data.dailyTradesReal !== undefined ? Number(data.dailyTradesReal) : prev.dailyTradesReal;
+          const dailyTradesDemo = data.dailyTradesDemo !== undefined ? Number(data.dailyTradesDemo) : prev.dailyTradesDemo;
+          return {
+            ...prev,
+            realBalance: realBal,
+            demoBalance: demoBal,
+            totalProfitReal,
+            totalProfitDemo,
+            dailyProfitReal,
+            dailyProfitDemo,
+            dailyTradesReal,
+            dailyTradesDemo,
+            profit: isReal ? Number(totalProfitReal ?? prev.profit) : Number(totalProfitDemo ?? prev.profit),
+            dailyProfit: isReal ? Number(dailyProfitReal ?? prev.dailyProfit) : Number(dailyProfitDemo ?? prev.dailyProfit),
+            dailyTrades: isReal ? Number(dailyTradesReal ?? prev.dailyTrades) : Number(dailyTradesDemo ?? prev.dailyTrades),
+          };
+        });
+        refreshData();
+      } catch {
+        // Ignore malformed SSE payload
+      }
+    };
+
+    es.addEventListener('bot-update', handleBotUpdate);
+    es.addEventListener('account-update', handleAccountUpdate);
+
+    return () => {
+      es.removeEventListener('bot-update', handleBotUpdate);
+      es.removeEventListener('account-update', handleAccountUpdate);
+      es.close();
+    };
+  }, [user?.id, refreshData]);
+
+  // Periodic polling while logged in and visible (safety fallback behind SSE)
   const hasActiveBot = Boolean(
     user &&
       (Object.values(user.bots || {}).some(Boolean) ||
@@ -375,7 +564,7 @@ export function useStore() {
 
   useEffect(() => {
     if (!user?.id) return;
-    const intervalMs = hasActiveBot || hasOpenTrades ? 2500 : 10000;
+    const intervalMs = hasActiveBot || hasOpenTrades ? 1500 : 10000;
 
     const tick = () => {
       if (document.visibilityState === 'visible') {
@@ -427,6 +616,22 @@ export function useStore() {
             ),
           };
         });
+
+        const currentTrades = userRef.current?.trades || [];
+        const closedTrade = currentTrades.find((t) => t.id === tradeId);
+        const stake = closedTrade ? closedTrade.amount : Number(res.data.stake || 0);
+        const totalPayout = Math.max(0, Number((stake + profit).toFixed(2)));
+        window.dispatchEvent(
+          new CustomEvent('trade-closed', {
+            detail: {
+              title: profit >= 0 ? 'Trade Settled' : 'Trade Settled',
+              message: profit >= 0
+                ? `Trade closed with +$${profit.toFixed(2)} profit. Total payout of $${totalPayout.toFixed(2)} credited to your balance.`
+                : `Trade finished. -$${Math.abs(profit).toFixed(2)} loss deducted from balance.`,
+              type: profit >= 0 ? 'success' : 'info',
+            },
+          })
+        );
         refreshData();
       }
     } catch (err: any) {
@@ -456,7 +661,7 @@ export function useStore() {
         }
       });
     };
-    const timer = setInterval(checkExpirations, 1500);
+    const timer = setInterval(checkExpirations, 500);
     return () => clearInterval(timer);
   }, [hasOpenTrades, closeTrade]);
 
@@ -746,133 +951,206 @@ export function useStore() {
     }
   };
 
-  const toggleBot = async (botId: string) => {
-    if (!user) return;
-    const isWizard = botId === 'wizard1' || botId === 'wizard2';
-    if (isWizard && user.activeAccount === 'DEMO') {
-      throw new Error('Vertex bots cannot be used with Demo accounts. Please switch to a REAL account.');
-    }
-    if (isWizard && user.role !== 'marketer' && user.role !== 'admin') {
-      if (!(user.unlockedBotIds || []).includes(botId)) {
-        throw new Error('LOCKED');
+  const toggleBot = async (
+    botId: string,
+    configOverride?: { coin: string; timeframe: string; stake: number; targetProfit: number }
+  ) => {
+    const runToggle = async () => {
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+
+      const isWizard = botId === 'wizard1' || botId === 'wizard2';
+      if (isWizard && currentUser.activeAccount === 'DEMO') {
+        throw new Error('Vertex bots cannot be used with Demo accounts. Please switch to a REAL account.');
       }
-    }
-
-    const updatedBots = { ...user.bots };
-    let updatedActiveCustomBotIds = [...(user.activeCustomBotIds || [])];
-    const isActivating =
-      botId in updatedBots
-        ? !updatedBots[botId as keyof User['bots']]
-        : !updatedActiveCustomBotIds.includes(botId);
-
-    const updatedConfigs = { ...(user.botConfigs || {}) };
-    if (!isActivating) {
-      updatedConfigs[botId] = {
-        ...(updatedConfigs[botId] || { coin: 'BTC', timeframe: '1M', targetProfit: 0 }),
-        stake: 10,
-      };
-    }
-
-    if (botId in updatedBots) {
-      const key = botId as keyof User['bots'];
-      updatedBots[key] = !updatedBots[key];
-    } else if (updatedActiveCustomBotIds.includes(botId)) {
-      updatedActiveCustomBotIds = updatedActiveCustomBotIds.filter((id) => id !== botId);
-    } else {
-      updatedActiveCustomBotIds.push(botId);
-    }
-
-    if (isActivating) {
-      const currentDailyProfit =
-        user.activeAccount === 'REAL' ? user.dailyProfitReal || 0 : user.dailyProfitDemo || 0;
-      botSessionStartProfits.current[botId] = currentDailyProfit;
-    } else {
-      const botConfig = user.botConfigs?.[botId] || {};
-      const botStake = botConfig.stake || user.botStake || 10;
-      const targetPct = botConfig.targetProfit || user.targetProfitPercentage || 0;
-      const profitGoal = (botStake * targetPct) / 100;
-      const currentDailyProfit =
-        user.activeAccount === 'REAL' ? user.dailyProfitReal || 0 : user.dailyProfitDemo || 0;
-      const actualProfit = Number(
-        (currentDailyProfit - (botSessionStartProfits.current[botId] || 0)).toFixed(2)
-      );
-      const actualBalance = user.activeAccount === 'REAL' ? user.realBalance : user.demoBalance;
-
-      axios
-        .post('/api/bots/stop-log', {
-          botId,
-          reason: 'MANUAL',
-          isUserInitiated: true,
-          profitGoal,
-          actualProfit,
-          actualBalance,
-          minRequiredBalance: botStake,
-        })
-        .catch(() => {});
-      delete botSessionStartProfits.current[botId];
-    }
-
-    const previousUser = user;
-    const optimisticUser: User = {
-      ...user,
-      bots: updatedBots,
-      activeCustomBotIds: updatedActiveCustomBotIds,
-      botConfigs: updatedConfigs,
-      botStats: {
-        ...(user.botStats || {}),
-        session_start_profits: botSessionStartProfits.current,
-      },
-    };
-    setUser(optimisticUser);
-
-    try {
-      const updatePayload = {
-        scalping_active: updatedBots.scalping,
-        trend_active: updatedBots.trend,
-        ai_active: updatedBots.ai,
-        custom_active: updatedBots.custom,
-        bot_stats: {
-          ...(user.botStats || {}),
-          active_states: {
-            ...(user.botStats?.active_states || {}),
-            vortex: updatedBots.vortex,
-            orbit: updatedBots.orbit,
-            starlight: updatedBots.starlight,
-            galaxy: updatedBots.galaxy,
-            nova: updatedBots.nova,
-            wizard1: updatedBots.wizard1,
-            wizard2: updatedBots.wizard2,
-            active_custom_ids: updatedActiveCustomBotIds,
-          },
-          configs: updatedConfigs,
-          session_start_profits: botSessionStartProfits.current,
-        },
-        updated_at: new Date().toISOString(),
-      };
-
-      const res = await axios.post('/api/bot/toggle', {
-        botId,
-        active: isActivating,
-        updatePayload,
-      });
-
-      if (!res.data?.success) {
-        throw new Error(res.data?.error || 'Failed to update bot status');
+      if (isWizard && currentUser.role !== 'marketer' && currentUser.role !== 'admin') {
+        if (!(currentUser.unlockedBotIds || []).includes(botId)) {
+          throw new Error('LOCKED');
+        }
       }
 
-      if (isActivating) {
+      const updatedBots = { ...currentUser.bots };
+      let updatedActiveCustomBotIds = [...(currentUser.activeCustomBotIds || [])];
+      const isActivating =
+        botId in updatedBots
+          ? !updatedBots[botId as keyof User['bots']]
+          : !updatedActiveCustomBotIds.includes(botId);
+
+      const existingBotConfig = currentUser.botConfigs?.[botId] || {
+        coin: 'BTC',
+        timeframe: '1M',
+        stake: currentUser.botStake || 10,
+        targetProfit: currentUser.targetProfitPercentage || 0,
+      };
+      const updatedConfigs = {
+        ...(currentUser.botConfigs || {}),
+        [botId]: configOverride
+          ? {
+              coin: configOverride.coin,
+              timeframe: configOverride.timeframe,
+              stake: Math.min(Math.max(1, Number(configOverride.stake) || 10), 50000),
+              targetProfit: Math.max(0, Number(configOverride.targetProfit) || 0),
+            }
+          : existingBotConfig,
+      };
+
+      if (botId in updatedBots) {
+        const key = botId as keyof User['bots'];
+        updatedBots[key] = isActivating;
+      } else if (!isActivating) {
+        updatedActiveCustomBotIds = updatedActiveCustomBotIds.filter((id) => id !== botId);
+      } else if (!updatedActiveCustomBotIds.includes(botId)) {
+        updatedActiveCustomBotIds.push(botId);
+      }
+
+      if (!isActivating) {
+        const botConfig = updatedConfigs[botId] || {};
+        const botStake = botConfig.stake || currentUser.botStake || 10;
+        const targetPct = botConfig.targetProfit || currentUser.targetProfitPercentage || 0;
+        const profitGoal = (botStake * targetPct) / 100;
+        const actualProfit = Number(currentUser.botStats?.session_profits?.[botId] ?? 0);
+        const actualBalance = currentUser.activeAccount === 'REAL' ? currentUser.realBalance : currentUser.demoBalance;
+
         axios
-          .post('/api/bot/simulate-now')
-          .then(() => {
-            setTimeout(() => refreshData(), 2500);
-            setTimeout(() => refreshData(), 7500);
+          .post('/api/bots/stop-log', {
+            botId,
+            reason: 'MANUAL',
+            isUserInitiated: true,
+            profitGoal,
+            actualProfit,
+            actualBalance,
+            minRequiredBalance: botStake,
           })
           .catch(() => {});
       }
-    } catch (err: any) {
-      setUser(previousUser);
-      throw new Error(err?.response?.data?.error || err?.message || 'Failed to update bot status.');
-    }
+
+      const nowTs = Date.now();
+      inFlightBotTogglesRef.current.add(botId);
+      lastBotMutationByBotRef.current[botId] = nowTs;
+      lastAnyBotMutationAtRef.current = nowTs;
+      lastBalanceMutationAtRef.current = nowTs;
+
+      const previousUser = currentUser;
+      const optimisticSessionProfits = { ...(currentUser.botStats?.session_profits || {}) };
+      if (isActivating) {
+        optimisticSessionProfits[botId] = 0;
+      } else {
+        delete optimisticSessionProfits[botId];
+      }
+
+      const optimisticUser: User = {
+        ...currentUser,
+        bots: updatedBots,
+        activeCustomBotIds: updatedActiveCustomBotIds,
+        botConfigs: updatedConfigs,
+        botStats: {
+          ...(currentUser.botStats || {}),
+          session_profits: optimisticSessionProfits,
+        },
+      };
+      userRef.current = optimisticUser;
+      setUser(optimisticUser);
+
+      try {
+        const updatePayload = {
+          bot_stats: {
+            configs: {
+              [botId]: updatedConfigs[botId],
+            },
+          },
+          updated_at: new Date().toISOString(),
+        };
+
+        const res = await axios.post('/api/bot/toggle', {
+          botId,
+          active: isActivating,
+          updatePayload,
+        }, { timeout: 15000 });
+
+        if (!res.data?.success) {
+          throw new Error(res.data?.error || 'Failed to update bot status');
+        }
+
+        const doneTs = Date.now();
+        lastBalanceMutationAtRef.current = doneTs;
+        lastAnyBotMutationAtRef.current = doneTs;
+        lastBotMutationByBotRef.current[botId] = doneTs;
+
+        const instant = res.data?.instantResult;
+        const stoppedList = res.data?.stoppedBots || instant?.stoppedBots || [];
+
+        setUser((prev) => {
+          if (!prev) return prev;
+          const isReal = prev.activeAccount === 'REAL';
+          const uRow = instant?.updatedUserRow;
+          const realBal = uRow?.real_balance !== undefined ? Math.max(0, Number(uRow.real_balance)) : prev.realBalance;
+          const demoBal = uRow?.demo_balance !== undefined ? Math.max(0, Number(uRow.demo_balance)) : prev.demoBalance;
+          const totalProfitReal = uRow?.total_profit_real !== undefined ? Number(uRow.total_profit_real) : prev.totalProfitReal;
+          const totalProfitDemo = uRow?.total_profit_demo !== undefined ? Number(uRow.total_profit_demo) : prev.totalProfitDemo;
+          const dailyProfitReal = uRow?.daily_profit_real !== undefined ? Number(uRow.daily_profit_real) : prev.dailyProfitReal;
+          const dailyProfitDemo = uRow?.daily_profit_demo !== undefined ? Number(uRow.daily_profit_demo) : prev.dailyProfitDemo;
+          const dailyTradesReal = uRow?.daily_trades_real !== undefined ? Number(uRow.daily_trades_real) : prev.dailyTradesReal;
+          const dailyTradesDemo = uRow?.daily_trades_demo !== undefined ? Number(uRow.daily_trades_demo) : prev.dailyTradesDemo;
+
+          let mergedTrades = prev.trades || [];
+          if (instant?.trade?.id) {
+            const byId = new Map<string, Trade>();
+            byId.set(instant.trade.id, instant.trade);
+            mergedTrades.forEach((t) => {
+              if (t?.id && !byId.has(t.id)) byId.set(t.id, t);
+            });
+            mergedTrades = Array.from(byId.values())
+              .sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0))
+              .slice(0, 60);
+          }
+
+          const nextBots = res.data?.bots || instant?.bots || instant?.stoppedState?.bots || prev.bots;
+          const nextCustomIds = res.data?.activeCustomBotIds || instant?.activeCustomBotIds || instant?.stoppedState?.activeCustomBotIds || prev.activeCustomBotIds;
+          const nextConfigs = res.data?.botConfigs || instant?.botConfigs || instant?.stoppedState?.botConfigs || prev.botConfigs;
+          const nextBotStats = res.data?.botStats || instant?.botStats || instant?.stoppedState?.botStats || prev.botStats;
+          const nextBotLogs = res.data?.botLogs || instant?.botLogs || instant?.stoppedState?.botLogs || prev.botLogs;
+
+          const nextUser: User = {
+            ...prev,
+            realBalance: realBal,
+            demoBalance: demoBal,
+            totalProfitReal,
+            totalProfitDemo,
+            dailyProfitReal,
+            dailyProfitDemo,
+            dailyTradesReal,
+            dailyTradesDemo,
+            profit: isReal ? Number(totalProfitReal ?? prev.profit) : Number(totalProfitDemo ?? prev.profit),
+            dailyProfit: isReal ? Number(dailyProfitReal ?? prev.dailyProfit) : Number(dailyProfitDemo ?? prev.dailyProfit),
+            dailyTrades: isReal ? Number(dailyTradesReal ?? prev.dailyTrades) : Number(dailyTradesDemo ?? prev.dailyTrades),
+            bots: nextBots ? { ...prev.bots, ...nextBots } : prev.bots,
+            activeCustomBotIds: Array.isArray(nextCustomIds) ? nextCustomIds : prev.activeCustomBotIds,
+            botConfigs: nextConfigs || prev.botConfigs,
+            botStats: nextBotStats || prev.botStats,
+            botLogs: Array.isArray(nextBotLogs) ? nextBotLogs : prev.botLogs,
+            trades: mergedTrades,
+          };
+          userRef.current = nextUser;
+          return nextUser;
+        });
+
+        if (Array.isArray(stoppedList) && stoppedList.length > 0) {
+          window.dispatchEvent(new CustomEvent('bot-stopped', { detail: stoppedList }));
+        }
+
+        return { stopped: Boolean(instant?.stopped), stoppedList };
+      } catch (err: any) {
+        userRef.current = previousUser;
+        setUser(previousUser);
+        throw new Error(err?.response?.data?.error || err?.message || 'Failed to update bot status.');
+      } finally {
+        inFlightBotTogglesRef.current.delete(botId);
+      }
+    };
+
+    const nextPromise = botToggleQueueRef.current.then(runToggle, runToggle);
+    botToggleQueueRef.current = nextPromise.catch(() => {});
+    return nextPromise;
   };
 
   const addBotProfit = async (_amount: number, _botId?: string, _log?: string) => {
@@ -944,6 +1222,7 @@ export function useStore() {
         price: Number(created.price),
         status: created.status || 'OPEN',
         profit: Number(created.profit || 0),
+        targetProfit: created.target_profit !== undefined && created.target_profit !== null ? Number(created.target_profit) : undefined,
         timestamp: new Date(created.timestamp || Date.now()).getTime(),
         accountType: (created.account_type || trade.accountType) as AccountType,
         duration: created.duration,

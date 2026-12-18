@@ -200,6 +200,57 @@ async function requireAdmin(req: express.Request, res: express.Response) {
   return authUser;
 }
 
+const sseClientsByUser = new Map<string, Set<express.Response>>();
+
+function pushUserRealtimeEvent(userId: string, eventName: string, payload: any) {
+  const clients = sseClientsByUser.get(userId);
+  if (!clients || clients.size === 0) return;
+  const serialized = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const res of Array.from(clients)) {
+    try {
+      res.write(serialized);
+    } catch {
+      clients.delete(res);
+    }
+  }
+}
+
+router.get('/events', async (req, res) => {
+  const authUser = await requireAuth(req, res);
+  if (!authUser) return;
+
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  (res as any).flushHeaders?.();
+
+  let clients = sseClientsByUser.get(authUser.id);
+  if (!clients) {
+    clients = new Set();
+    sseClientsByUser.set(authUser.id, clients);
+  }
+  clients.add(res);
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, ts: Date.now() })}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}\n\n`);
+    } catch {
+      clearInterval(keepAlive);
+    }
+  }, 20000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    const set = sseClientsByUser.get(authUser.id);
+    if (set) {
+      set.delete(res);
+      if (set.size === 0) sseClientsByUser.delete(authUser.id);
+    }
+  });
+});
+
 router.get('/bot/status', async (req, res) => {
   const admin = await requireAdmin(req, res);
   if (!admin) return;
@@ -216,8 +267,9 @@ router.get('/bot/status', async (req, res) => {
 router.post('/bot/simulate-now', async (req, res) => {
   const authUser = await requireAuth(req, res);
   if (!authUser) return;
+  knownActiveBotUserIds.add(authUser.id);
   if (isSimulationRunning) {
-    return res.status(400).json({ error: 'Simulation already running', last_run: lastSimulationTime });
+    return res.json({ success: true, queued: true, message: 'Simulation cycle active' });
   }
   runBotSimulation();
   res.json({ success: true, message: 'Simulation triggered' });
@@ -228,29 +280,32 @@ if (!supabaseAdmin) {
 } else {
   console.log('[Supabase] Admin client initialized successfully.');
   
-    // Randomized loop for extreme responsiveness (Range 2-7s total cycle)
-    console.log('[Bot-Sim] Initializing randomized simulation loop...');
-    
-    const scheduleNextSimulation = async () => {
-      try {
-        // Random interval between 2 and 7 seconds as requested
-        const nextInterval = 2000 + Math.random() * 5000;
-        setTimeout(async () => {
-          try {
-            await runBotSimulation();
-          } catch (err) {
-            console.error('[Bot-Sim] Loop Error:', err);
-          } finally {
-            scheduleNextSimulation();
-          }
-        }, nextInterval);
-      } catch (err) {
-        console.error('[Bot-Sim] Scheduler Error:', err);
-        setTimeout(scheduleNextSimulation, 5000);
-      }
-    };
+  // Strict max-7s cycle-to-cycle bot loop (2.5s - 6.5s)
+  console.log('[Bot-Sim] Initializing <=7s simulation loop...');
   
-  scheduleNextSimulation();
+  const scheduleNextSimulation = () => {
+    // Target cycle-to-cycle period strictly between 2.5s and 6.5s (max 7s)
+    const targetPeriodMs = 2500 + Math.random() * 4000;
+    setTimeout(async () => {
+      const cycleStart = Date.now();
+      try {
+        await runBotSimulation();
+      } catch (err) {
+        console.error('[Bot-Sim] Loop Error:', err);
+      } finally {
+        const elapsed = Date.now() - cycleStart;
+        const remainingWait = Math.max(500, targetPeriodMs - elapsed);
+        setTimeout(() => {
+          scheduleNextSimulation();
+        }, remainingWait);
+      }
+    }, 50);
+  };
+  
+  // Trigger first sweep shortly after startup
+  setTimeout(() => {
+    runBotSimulation().finally(() => scheduleNextSimulation());
+  }, 1000);
 
   // Initialize Manual Trade Reconciler (Runs every 1 second to ensure no trade gets stuck)
   console.log('[Trade-Reconciler] Initializing manual trade monitor...');
@@ -278,6 +333,9 @@ let isReconcilingTrades = false;
 const blockedTradesCooldown = new Map<string, number>();
 const withdrawalInFlight = new Set<string>();
 const userBalanceLockQueues = new Map<string, Promise<void>>();
+const userBotLockQueues = new Map<string, Promise<void>>();
+const knownActiveBotUserIds = new Set<string>();
+let lastFullBotScanAt = 0;
 
 async function withUserBalanceLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
   const prev = userBalanceLockQueues.get(userId) || Promise.resolve();
@@ -294,6 +352,25 @@ async function withUserBalanceLock<T>(userId: string, fn: () => Promise<T>): Pro
     release();
     if (userBalanceLockQueues.get(userId) === chained) {
       userBalanceLockQueues.delete(userId);
+    }
+  }
+}
+
+async function withUserBotLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = userBotLockQueues.get(userId) || Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => next, () => next);
+  userBotLockQueues.set(userId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (userBotLockQueues.get(userId) === chained) {
+      userBotLockQueues.delete(userId);
     }
   }
 }
@@ -323,28 +400,28 @@ async function applyUserBalanceDeltaSafely(userId: string, deltas: UserBalanceDe
     }
 
     const patch: Record<string, any> = { updated_at: new Date().toISOString() };
-    if (deltas.realBalanceDelta) {
+    if (deltas.realBalanceDelta !== undefined && Number.isFinite(deltas.realBalanceDelta)) {
       patch.real_balance = Math.max(0, Number(((Number(latestUser.real_balance) || 0) + deltas.realBalanceDelta).toFixed(2)));
     }
-    if (deltas.demoBalanceDelta) {
+    if (deltas.demoBalanceDelta !== undefined && Number.isFinite(deltas.demoBalanceDelta)) {
       patch.demo_balance = Math.max(0, Number(((Number(latestUser.demo_balance) || 0) + deltas.demoBalanceDelta).toFixed(2)));
     }
-    if (deltas.totalProfitRealDelta) {
+    if (deltas.totalProfitRealDelta !== undefined && Number.isFinite(deltas.totalProfitRealDelta)) {
       patch.total_profit_real = Number(((Number(latestUser.total_profit_real) || 0) + deltas.totalProfitRealDelta).toFixed(2));
     }
-    if (deltas.totalProfitDemoDelta) {
+    if (deltas.totalProfitDemoDelta !== undefined && Number.isFinite(deltas.totalProfitDemoDelta)) {
       patch.total_profit_demo = Number(((Number(latestUser.total_profit_demo) || 0) + deltas.totalProfitDemoDelta).toFixed(2));
     }
-    if (deltas.dailyProfitRealDelta) {
+    if (deltas.dailyProfitRealDelta !== undefined && Number.isFinite(deltas.dailyProfitRealDelta)) {
       patch.daily_profit_real = Number(((Number(latestUser.daily_profit_real) || 0) + deltas.dailyProfitRealDelta).toFixed(2));
     }
-    if (deltas.dailyProfitDemoDelta) {
+    if (deltas.dailyProfitDemoDelta !== undefined && Number.isFinite(deltas.dailyProfitDemoDelta)) {
       patch.daily_profit_demo = Number(((Number(latestUser.daily_profit_demo) || 0) + deltas.dailyProfitDemoDelta).toFixed(2));
     }
-    if (deltas.dailyTradesRealDelta) {
+    if (deltas.dailyTradesRealDelta !== undefined && Number.isFinite(deltas.dailyTradesRealDelta)) {
       patch.daily_trades_real = (Number(latestUser.daily_trades_real) || 0) + deltas.dailyTradesRealDelta;
     }
-    if (deltas.dailyTradesDemoDelta) {
+    if (deltas.dailyTradesDemoDelta !== undefined && Number.isFinite(deltas.dailyTradesDemoDelta)) {
       patch.daily_trades_demo = (Number(latestUser.daily_trades_demo) || 0) + deltas.dailyTradesDemoDelta;
     }
 
@@ -459,7 +536,7 @@ async function reconcileManualTrades() {
     const tradeUserIds = [...new Set(openTrades.map(t => t.user_id))];
     const { data: userDataForReconcile } = await supabaseAdmin
       .from('users')
-      .select('id, email, real_balance, demo_balance, total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo, daily_trades_real, daily_trades_demo')
+      .select('id, email, role, real_balance, demo_balance, total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo, daily_trades_real, daily_trades_demo')
       .in('id', tradeUserIds);
     
     const usersLookup = new Map(userDataForReconcile?.map(u => [u.id, u]) || []);
@@ -474,12 +551,6 @@ async function reconcileManualTrades() {
       const isReal = trade.account_type === 'REAL';
       const balance = user ? Math.max(0, (isReal ? Number(user.real_balance) : Number(user.demo_balance)) || 0) : 0;
       
-      const MIN_MANUAL_BALANCE = 3;
-      if (balance < MIN_MANUAL_BALANCE) {
-        console.log(`[Trade-Reconciler] Force closing trade ${trade.id} for user ${user?.email || trade.user_id}: Balance below $${MIN_MANUAL_BALANCE}`);
-        return true; // Expire immediately if balance is too low
-      }
-
       const startTime = isNaN(Number(trade.timestamp)) 
         ? new Date(trade.timestamp).getTime() 
         : Number(trade.timestamp);
@@ -501,7 +572,12 @@ async function reconcileManualTrades() {
         const user = usersLookup.get(trade.user_id);
         if (!user) continue;
 
-        const profitValue = Number(trade.target_profit || 0);
+        const isMarketerOrAdmin = user.role === 'marketer' || user.role === 'admin' || SERVER_ADMIN_EMAILS.includes((user.email || '').toLowerCase());
+        const stake = Math.max(0, Number(trade.amount) || 0);
+        let profitValue = Number(trade.target_profit || 0);
+        if (isMarketerOrAdmin && profitValue <= 0) {
+          profitValue = Number((stake * 0.20).toFixed(2));
+        }
 
         // Perform conditional update for each trade to ensure it's still open
         let { data: updatedTrade, error: updateError } = await supabaseAdmin
@@ -557,8 +633,8 @@ async function reconcileManualTrades() {
 
         blockedTradesCooldown.delete(trade.id);
 
-        const profit = Number(trade.target_profit) || 0;
-        const stake = Math.max(0, Number(trade.amount) || 0);
+        const profit = profitValue;
+        const payoutDelta = Math.max(0, Number((stake + profit).toFixed(2)));
         const isReal = trade.account_type === 'REAL';
         
         const balanceField = isReal ? 'real_balance' : 'demo_balance';
@@ -567,8 +643,7 @@ async function reconcileManualTrades() {
         const dailyTradesField = isReal ? 'daily_trades_real' : 'daily_trades_demo';
 
         const currentBalance = Math.max(0, Number(user[balanceField]) || 0);
-        // SAFETY: Use Math.max(0, ...) to ensure balance never goes negative
-        const newBalance = Math.max(0, Number((currentBalance + stake + profit).toFixed(2)));
+        const newBalance = Math.max(0, Number((currentBalance + payoutDelta).toFixed(2)));
         const newTotalProfit = Number(((Number(user[totalProfitField]) || 0) + profit).toFixed(2));
         const newDailyProfit = Number(((Number(user[dailyProfitField]) || 0) + profit).toFixed(2));
         const newDailyTrades = (Number(user[dailyTradesField]) || 0) + 1;
@@ -581,12 +656,12 @@ async function reconcileManualTrades() {
 
         const prevDeltas: UserBalanceDeltaPayload = userUpdates.get(user.id) || {};
         if (isReal) {
-          prevDeltas.realBalanceDelta = Number(((prevDeltas.realBalanceDelta || 0) + stake + profit).toFixed(2));
+          prevDeltas.realBalanceDelta = Number(((prevDeltas.realBalanceDelta || 0) + payoutDelta).toFixed(2));
           prevDeltas.totalProfitRealDelta = Number(((prevDeltas.totalProfitRealDelta || 0) + profit).toFixed(2));
           prevDeltas.dailyProfitRealDelta = Number(((prevDeltas.dailyProfitRealDelta || 0) + profit).toFixed(2));
           prevDeltas.dailyTradesRealDelta = (prevDeltas.dailyTradesRealDelta || 0) + 1;
         } else {
-          prevDeltas.demoBalanceDelta = Number(((prevDeltas.demoBalanceDelta || 0) + stake + profit).toFixed(2));
+          prevDeltas.demoBalanceDelta = Number(((prevDeltas.demoBalanceDelta || 0) + payoutDelta).toFixed(2));
           prevDeltas.totalProfitDemoDelta = Number(((prevDeltas.totalProfitDemoDelta || 0) + profit).toFixed(2));
           prevDeltas.dailyProfitDemoDelta = Number(((prevDeltas.dailyProfitDemoDelta || 0) + profit).toFixed(2));
           prevDeltas.dailyTradesDemoDelta = (prevDeltas.dailyTradesDemoDelta || 0) + 1;
@@ -603,7 +678,19 @@ async function reconcileManualTrades() {
       console.log(`[Trade-Reconciler] Executing balance updates for ${userUpdates.size} users...`);
       for (const [userId, deltas] of userUpdates.entries()) {
         try {
-          await applyUserBalanceDeltaSafely(userId, deltas);
+          const updatedRow = await applyUserBalanceDeltaSafely(userId, deltas);
+          if (updatedRow) {
+            pushUserRealtimeEvent(userId, 'account-update', {
+              realBalance: Math.max(0, Number(updatedRow.real_balance ?? 0)),
+              demoBalance: Math.max(0, Number(updatedRow.demo_balance ?? 0)),
+              totalProfitReal: Number(updatedRow.total_profit_real ?? 0),
+              totalProfitDemo: Number(updatedRow.total_profit_demo ?? 0),
+              dailyProfitReal: Number(updatedRow.daily_profit_real ?? 0),
+              dailyProfitDemo: Number(updatedRow.daily_profit_demo ?? 0),
+              dailyTradesReal: Number(updatedRow.daily_trades_real ?? 0),
+              dailyTradesDemo: Number(updatedRow.daily_trades_demo ?? 0),
+            });
+          }
         } catch (e: any) {
           console.error(`[Trade-Reconciler] Exception updating user ${userId}:`, e.message);
         }
@@ -620,112 +707,269 @@ async function reconcileManualTrades() {
 
 // BOT SIMULATION LOGIC (Backend authoritative)
 let isSimulationRunning = false;
+let simulationStartedAt = 0;
 let lastSimulationTime: string | null = null;
 let simulationCycleCount = 0;
 let activeUserIds: string[] = [];
 
+function resolveBotType(botId: string): 'standard' | 'custom' {
+  return botId === 'custom' || botId.startsWith('custom-') ? 'custom' : 'standard';
+}
+
+function getBotWinChance(user: { id: string; email?: string; role?: string; active_account?: string }): number {
+  if (user.active_account === 'DEMO') return 0.96;
+  if (isAdminUser({ id: user.id, email: user.email }, user.role)) return 0.98;
+  if (user.role === 'marketer') return 0.94;
+  return 0.15;
+}
+
+function pickBotCoin(configuredSymbol?: string) {
+  if (configuredSymbol) {
+    const matched = CRYPTO_LIST.find(c => c.symbol === configuredSymbol);
+    if (matched) return matched;
+  }
+  return CRYPTO_LIST[Math.floor(Math.random() * CRYPTO_LIST.length)];
+}
+
+function buildBotsFlagsFromSettings(settings: any, activeStates: Record<string, any> = {}) {
+  return {
+    scalping: settings?.scalping_active === true,
+    trend: settings?.trend_active === true,
+    ai: settings?.ai_active === true,
+    vortex: activeStates.vortex === true || activeStates.vortex === 'true',
+    orbit: activeStates.orbit === true || activeStates.orbit === 'true',
+    starlight: activeStates.starlight === true || activeStates.starlight === 'true',
+    galaxy: activeStates.galaxy === true || activeStates.galaxy === 'true',
+    nova: activeStates.nova === true || activeStates.nova === 'true',
+    wizard1: activeStates.wizard1 === true || activeStates.wizard1 === 'true',
+    wizard2: activeStates.wizard2 === true || activeStates.wizard2 === 'true',
+    custom: settings?.custom_active === true
+  };
+}
+
+const lastManualToggleTsByUser = new Map<string, number>();
+
 // Helper for immediate bot execution (used when user clicks "Run")
 async function executeInstantBotTrade(userId: string, targetBotId: string) {
-  if (!supabaseAdmin || withdrawalInFlight.has(userId)) return;
-  
-  try {
-    // 1. Fetch current user and bot settings
-    const { data: userData, error: userError } = await supabaseAdmin
-      .from('users')
-      .select('id, email, username, role, verification_status, real_balance, demo_balance, daily_profit_real, daily_profit_demo, total_profit_real, total_profit_demo, daily_trades_real, daily_trades_demo, active_account')
-      .eq('id', userId)
-      .single();
+  if (!supabaseAdmin || withdrawalInFlight.has(userId)) return null;
 
-    const { data: settingsData, error: settingsError } = await supabaseAdmin
-      .from('bot_settings')
-      .select('*')
-      .eq('user_id', userId)
-      .single();
+  return withUserBotLock(userId, async () => {
+    try {
+      const [{ data: userData, error: userError }, { data: settingsData, error: settingsError }] = await Promise.all([
+        supabaseAdmin!
+          .from('users')
+          .select('id, email, username, role, verification_status, real_balance, demo_balance, daily_profit_real, daily_profit_demo, total_profit_real, total_profit_demo, daily_trades_real, daily_trades_demo, active_account')
+          .eq('id', userId)
+          .single(),
+        supabaseAdmin!
+          .from('bot_settings')
+          .select('*')
+          .eq('user_id', userId)
+          .order('updated_at', { ascending: false })
+          .limit(1)
+          .maybeSingle()
+      ]);
 
-    if (userError || settingsError || !userData || !settingsData) {
-      console.error(`[Bot-Sim] Instant trade failed to fetch data for user ${userId}`);
-      return;
-    }
+      if (userError || settingsError || !userData || !settingsData) {
+        console.error(`[Bot-Sim] Instant trade failed to fetch data for user ${userId}`);
+        return null;
+      }
 
-    // 2. Perform the trade logic (Simplified version of simulation loop for 1 user/bot)
-    const botId = targetBotId;
-    const botStats = settingsData.bot_stats || {};
-    const botConfigs = botStats.configs || {};
-    const botConfig = botConfigs[botId] || {};
-    const botStake = Number(botConfig.stake || settingsData.bot_stake || 10);
-    
-    const isReal = userData.active_account === 'REAL';
-    const currentBalance = isReal ? Number(userData.real_balance) : Number(userData.demo_balance);
+      const botId = targetBotId;
+      const botStats = settingsData.bot_stats || {};
+      const activeStates = botStats.active_states || {};
+      const isBotStillActive =
+        (botId === 'scalping' && settingsData.scalping_active) ||
+        (botId === 'trend' && settingsData.trend_active) ||
+        (botId === 'ai' && settingsData.ai_active) ||
+        (botId === 'custom' && settingsData.custom_active) ||
+        activeStates[botId] === true ||
+        activeStates[botId] === 'true' ||
+        (Array.isArray(activeStates.active_custom_ids) && activeStates.active_custom_ids.includes(botId));
 
-    if (currentBalance < botStake) return;
+      if (!isBotStillActive) return null;
 
-    let winChance = 0.65;
-    if (userData.active_account === 'DEMO') winChance = 0.96;
-    else if (isAdminUser({ id: userData.id, email: userData.email }, userData.role)) winChance = 0.98;
-    else if (userData.role === 'marketer') winChance = 0.86;
+      const botConfigs = botStats.configs || {};
+      const botConfig = botConfigs[botId] || {};
+      const botStake = Math.max(1, Number(botConfig.stake || settingsData.bot_stake || 10));
+      const botTargetPercentage = Math.max(0, Number(botConfig.targetProfit || settingsData.target_profit_percentage || 0));
+      const targetProfitAmount = Number(((botStake * botTargetPercentage) / 100).toFixed(2));
 
-    const isWin = Math.random() < winChance;
-    const baseProfitPercent = 0.02 + Math.random() * 0.08;
-    const profitAmount = isWin ? Number((botStake * baseProfitPercent).toFixed(2)) : -Number((botStake * baseProfitPercent * 0.9).toFixed(2));
+      const isReal = userData.active_account === 'REAL';
+      const currentBalance = Math.max(0, isReal ? Number(userData.real_balance || 0) : Number(userData.demo_balance || 0));
+      const sessionProfits = { ...(botStats.session_profits || {}) };
+      const currentSessionProfit = Number(sessionProfits[botId] || 0);
 
-    const updatedBotStats = { ...botStats };
-    updatedBotStats[botId] = {
-      profit: Number(((updatedBotStats[botId]?.profit || 0) + profitAmount).toFixed(2)),
-      trades: (updatedBotStats[botId]?.trades || 0) + 1
-    };
+      // Only auto-stop on Profit Goal (never deactivate itself due to balance thresholds)
+      if (botTargetPercentage > 0 && targetProfitAmount > 0 && currentSessionProfit >= targetProfitAmount) {
+        const stopped = await stopBotAtomic(userId, botId, resolveBotType(botId), 'PROFIT_GOAL_REACHED', currentSessionProfit, targetProfitAmount, currentBalance, botStake);
+        return { stopped: true, reason: 'PROFIT_GOAL_REACHED', stoppedState: stopped };
+      }
 
-    const randomCoin = CRYPTO_LIST[Math.floor(Math.random() * CRYPTO_LIST.length)];
-    const logEntry = {
-      botId,
-      message: `Bot executed ${profitAmount >= 0 ? 'profitable' : 'defensive'} trade on ${randomCoin.symbol}: ${profitAmount >= 0 ? '+' : ''}${profitAmount.toFixed(2)} USDT`,
-      timestamp: new Date().toISOString()
-    };
+      if (currentBalance <= 0) {
+        return null;
+      }
 
-    const mergedLogs = [logEntry, ...(settingsData.bot_logs || [])].slice(0, 50);
+      const effectiveStake = Math.min(botStake, Math.max(1, Number(currentBalance.toFixed(2))));
+      const winChance = getBotWinChance(userData);
+      const isWin = Math.random() < winChance;
+      const baseProfitPercent = 0.02 + Math.random() * 0.08;
+      let profitAmount = isWin
+        ? Number((effectiveStake * baseProfitPercent).toFixed(2))
+        : -Number((effectiveStake * baseProfitPercent * 0.9).toFixed(2));
 
-    // 3. Save to Database safely using just-in-time locked delta merge
-    const deltaPayload: UserBalanceDeltaPayload = isReal
-      ? {
-          realBalanceDelta: profitAmount,
-          totalProfitRealDelta: profitAmount,
-          dailyProfitRealDelta: profitAmount,
-          dailyTradesRealDelta: 1
+      // Cap single winning trade cleanly so profit hits goal accurately without overshooting
+      if (botTargetPercentage > 0 && targetProfitAmount > 0 && isWin) {
+        const remainingToGoal = Number((targetProfitAmount - currentSessionProfit).toFixed(2));
+        if (remainingToGoal >= 0.01 && profitAmount > remainingToGoal) {
+          profitAmount = remainingToGoal;
         }
-      : {
-          demoBalanceDelta: profitAmount,
-          totalProfitDemoDelta: profitAmount,
-          dailyProfitDemoDelta: profitAmount,
-          dailyTradesDemoDelta: 1
-        };
+      }
 
-    await applyUserBalanceDeltaSafely(userId, deltaPayload);
-    
-    await supabaseAdmin.from('bot_settings').upsert({
-      user_id: userId,
-      bot_type: 'multi', 
-      bot_stats: updatedBotStats,
-      bot_logs: mergedLogs,
-      updated_at: new Date().toISOString()
-    }, { onConflict: 'user_id' });
+      if (currentBalance + profitAmount < 0) {
+        profitAmount = -Number(currentBalance.toFixed(2));
+      }
 
-    await supabaseAdmin.from('trades').insert({
-      user_id: userId,
-      symbol: randomCoin.symbol, 
-      coin: randomCoin.symbol,
-      amount: botStake,
-      type: profitAmount >= 0 ? 'BUY' : 'SELL',
-      account_type: userData.active_account.toUpperCase(),
-      price: randomCoin.basePrice,
-      profit: profitAmount,
-      status: 'CLOSED',
-      timestamp: new Date().toISOString(),
-      source: 'BOT'
-    });
+      const newSessionProfit = Number((currentSessionProfit + profitAmount).toFixed(2));
+      sessionProfits[botId] = newSessionProfit;
 
-    console.log(`[Bot-Sim] Instant trade executed for user ${userData.email}. Profit: ${profitAmount}`);
-  } catch (err: any) {
-    console.error(`[Bot-Sim] Instant trade error:`, err.message);
-  }
+      const updatedBotStats = { ...botStats, session_profits: sessionProfits };
+      updatedBotStats[botId] = {
+        profit: Number(((updatedBotStats[botId]?.profit || 0) + profitAmount).toFixed(2)),
+        trades: (updatedBotStats[botId]?.trades || 0) + 1
+      };
+
+      const chosenCoin = pickBotCoin(botConfig.coin);
+      const nowIso = new Date().toISOString();
+      const logEntry = {
+        botId,
+        message: `Bot executed ${profitAmount >= 0 ? 'profitable' : 'defensive'} trade on ${chosenCoin.symbol}: ${profitAmount >= 0 ? '+' : ''}${profitAmount.toFixed(2)} USDT`,
+        timestamp: nowIso
+      };
+
+      const mergedLogs = [logEntry, ...(settingsData.bot_logs || [])].slice(0, 50);
+
+      const deltaPayload: UserBalanceDeltaPayload = isReal
+        ? {
+            realBalanceDelta: profitAmount,
+            totalProfitRealDelta: profitAmount,
+            dailyProfitRealDelta: profitAmount,
+            dailyTradesRealDelta: 1
+          }
+        : {
+            demoBalanceDelta: profitAmount,
+            totalProfitDemoDelta: profitAmount,
+            dailyProfitDemoDelta: profitAmount,
+            dailyTradesDemoDelta: 1
+          };
+
+      const [updatedUserRow, insertedTradeRes] = await Promise.all([
+        applyUserBalanceDeltaSafely(userId, deltaPayload),
+        supabaseAdmin!.from('trades').insert({
+          user_id: userId,
+          symbol: chosenCoin.symbol,
+          coin: chosenCoin.symbol,
+          amount: botStake,
+          type: profitAmount >= 0 ? 'BUY' : 'SELL',
+          account_type: userData.active_account.toUpperCase(),
+          price: chosenCoin.basePrice,
+          profit: profitAmount,
+          status: 'CLOSED',
+          timestamp: nowIso,
+          source: 'BOT'
+        }).select('id, coin, amount, type, price, status, profit, target_profit, account_type, timestamp, duration, source').single()
+      ]);
+
+      if (insertedTradeRes?.error) {
+        console.warn('[Bot-Sim] Instant trade insert warning:', insertedTradeRes.error.message);
+      }
+
+      await supabaseAdmin!.from('bot_settings').upsert({
+        user_id: userId,
+        bot_type: 'multi',
+        bot_stats: updatedBotStats,
+        bot_logs: mergedLogs,
+        updated_at: nowIso
+      }, { onConflict: 'user_id' });
+
+      const newBalance = Math.max(0, Number(updatedUserRow?.[isReal ? 'real_balance' : 'demo_balance'] ?? (currentBalance + profitAmount)));
+
+      let stoppedState: any = null;
+      const goalHit = botTargetPercentage > 0 && targetProfitAmount > 0 && newSessionProfit >= targetProfitAmount;
+      if (goalHit) {
+        stoppedState = await stopBotAtomic(
+          userId,
+          botId,
+          resolveBotType(botId),
+          'PROFIT_GOAL_REACHED',
+          newSessionProfit,
+          targetProfitAmount,
+          newBalance,
+          botStake,
+          true
+        );
+      }
+
+      const mappedTrade = insertedTradeRes?.data ? {
+        id: insertedTradeRes.data.id,
+        coin: insertedTradeRes.data.coin,
+        amount: Number(insertedTradeRes.data.amount),
+        type: insertedTradeRes.data.type,
+        price: Number(insertedTradeRes.data.price),
+        status: insertedTradeRes.data.status,
+        profit: Number(insertedTradeRes.data.profit),
+        timestamp: new Date(insertedTradeRes.data.timestamp).getTime(),
+        accountType: (insertedTradeRes.data.account_type || userData.active_account).toUpperCase(),
+        duration: insertedTradeRes.data.duration || 0,
+        source: 'BOT'
+      } : null;
+
+      const finalBotStats = stoppedState?.botStats || updatedBotStats;
+      const finalBotLogs = stoppedState?.botLogs || mergedLogs;
+      const finalBots = stoppedState?.bots || buildBotsFlagsFromSettings(settingsData, finalBotStats.active_states || activeStates);
+      const finalActiveCustomBotIds = stoppedState?.activeCustomBotIds || finalBotStats.active_states?.active_custom_ids || [];
+      const finalBotConfigs = stoppedState?.botConfigs || finalBotStats.configs || botConfigs;
+      const stoppedBotsList = goalHit ? [{ botId, reason: 'PROFIT_GOAL_REACHED', sessionProfit: newSessionProfit, goal: targetProfitAmount, balance: newBalance }] : [];
+
+      pushUserRealtimeEvent(userId, 'bot-update', {
+        ts: Date.now(),
+        realBalance: Math.max(0, Number(updatedUserRow?.real_balance ?? userData.real_balance ?? 0)),
+        demoBalance: Math.max(0, Number(updatedUserRow?.demo_balance ?? userData.demo_balance ?? 0)),
+        totalProfitReal: Number(updatedUserRow?.total_profit_real ?? userData.total_profit_real ?? 0),
+        totalProfitDemo: Number(updatedUserRow?.total_profit_demo ?? userData.total_profit_demo ?? 0),
+        dailyProfitReal: Number(updatedUserRow?.daily_profit_real ?? userData.daily_profit_real ?? 0),
+        dailyProfitDemo: Number(updatedUserRow?.daily_profit_demo ?? userData.daily_profit_demo ?? 0),
+        dailyTradesReal: Number(updatedUserRow?.daily_trades_real ?? userData.daily_trades_real ?? 0),
+        dailyTradesDemo: Number(updatedUserRow?.daily_trades_demo ?? userData.daily_trades_demo ?? 0),
+        bots: finalBots,
+        activeCustomBotIds: finalActiveCustomBotIds,
+        botConfigs: finalBotConfigs,
+        botStats: finalBotStats,
+        botLogs: finalBotLogs,
+        newTrades: mappedTrade ? [mappedTrade] : [],
+        stoppedBots: stoppedBotsList
+      });
+
+      console.log(`[Bot-Sim] Instant trade executed for user ${userData.email}. Profit: ${profitAmount}${goalHit ? ' (GOAL REACHED - STOPPED)' : ''}`);
+      return {
+        stopped: goalHit,
+        reason: goalHit ? 'PROFIT_GOAL_REACHED' : undefined,
+        profitAmount,
+        newBalance,
+        trade: mappedTrade,
+        bots: finalBots,
+        activeCustomBotIds: finalActiveCustomBotIds,
+        botConfigs: finalBotConfigs,
+        botStats: finalBotStats,
+        botLogs: finalBotLogs,
+        stoppedBots: stoppedBotsList,
+        updatedUserRow
+      };
+    } catch (err: any) {
+      console.error(`[Bot-Sim] Instant trade error:`, err.message);
+      return null;
+    }
+  });
 }
 
 // Auto-reject stale transactions (older than 10 minutes)
@@ -777,81 +1021,68 @@ console.log('[App] Environment Check:', {
 
   // BOT SIMULATION LOGIC (Backend authoritative)
   async function runBotSimulation() {
+    const nowMs = Date.now();
     if (isSimulationRunning) {
-      console.log(`[Bot-Sim] Skipping cycle #${simulationCycleCount + 1}: Previous cycle still running.`);
-      return;
+      if (nowMs - simulationStartedAt < 18000) {
+        return;
+      }
+      console.warn('[Bot-Sim] Previous simulation cycle exceeded 18s watchdog; resetting lock.');
     }
     isSimulationRunning = true;
+    simulationStartedAt = nowMs;
     lastSimulationTime = new Date().toISOString();
     simulationCycleCount++;
-    const currentActiveUsers: string[] = [];
-
-    if (simulationCycleCount % 5 === 0) {
-      console.log(`[Bot-Sim] Heartbeat: Cycle #${simulationCycleCount}`);
-    }
 
     try {
       if (!supabaseAdmin) {
-        console.warn('[Bot-Sim] Simulation skipped: supabaseAdmin client not initialized.');
         isSimulationRunning = false;
         return;
       }
 
-      // 1. Get bot_settings records - Fetch ALL to ensure no one is missed
-      if (simulationCycleCount % 10 === 0) console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] Fetching all bot settings...`);
-      
+      // 1. Discover active bot settings quickly:
+      // Full discovery sweep on startup and every 12 cycles (~60s); fast targeted lookup in between.
+      const needsFullScan = simulationCycleCount === 1 || (nowMs - lastFullBotScanAt) >= 45000;
       let allSettings: any[] | null = null;
       let fetchError: any = null;
-      
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        const { data, error } = await supabaseAdmin
+
+      if (!needsFullScan && knownActiveBotUserIds.size === 0) {
+        activeUserIds = [];
+        return;
+      }
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        let query = supabaseAdmin
           .from('bot_settings')
-          .select('user_id, scalping_active, trend_active, ai_active, custom_active, bot_stats, updated_at')
-          .order('updated_at', { ascending: false }); 
-        
+          .select('user_id, scalping_active, trend_active, ai_active, custom_active, bot_stats, updated_at');
+
+        if (!needsFullScan && knownActiveBotUserIds.size > 0) {
+          query = query.in('user_id', Array.from(knownActiveBotUserIds));
+        }
+
+        const { data, error } = await query;
         if (!error) {
           allSettings = data;
+          if (needsFullScan) lastFullBotScanAt = nowMs;
           break;
         }
-        
         fetchError = error;
-        const isTransient = error.message?.includes('timeout') || 
-                           error.message?.includes('PGRST002') || 
-                           error.code === '504' ||
-                           error.code === '57014' ||
-                           error.message?.includes('522');
-
-        if (isTransient && attempt < 3) {
-          console.warn(`[Bot-Sim] [Cycle #${simulationCycleCount}] Supabase busy (Attempt ${attempt}), retrying in ${attempt * 3}s...`);
-          await new Promise(r => setTimeout(r, attempt * 3000));
-        } else {
-          break; 
+        if (attempt === 1) {
+          await new Promise(r => setTimeout(r, 800));
         }
       }
 
       if (fetchError) {
-        const isTransient = fetchError.message?.includes('timeout') || 
-                           fetchError.message?.includes('PGRST002') || 
-                           fetchError.code === '504' ||
-                           fetchError.code === 'PGRST002' ||
-                           fetchError.message?.includes('522');
-
-        if (isTransient) {
-          console.warn(`[Bot-Sim] [Cycle #${simulationCycleCount}] Supabase is busy/timing out (522/Timeout). Error: ${fetchError.message}`);
-        } else {
-          console.error(`[Bot-Sim] [Cycle #${simulationCycleCount}] CRITICAL: Error fetching active bot settings:`, JSON.stringify(fetchError));
-        }
-        isSimulationRunning = false;
+        console.warn(`[Bot-Sim] [Cycle #${simulationCycleCount}] bot_settings query issue: ${fetchError.message}`);
         return;
       }
 
-      // 2. Pre-filter settings in memory to find truly active users before fetching user data
+      // 2. Filter truly active users and keep knownActiveBotUserIds accurate
       const activeSettings = (allSettings || []).filter(s => {
         const stats = s.bot_stats || {};
         const activeStates = stats.active_states || {};
         const hasActiveExtended = Object.values(activeStates).some(v => v === true || v === 'true');
         const hasCustomIds = Array.isArray(activeStates.active_custom_ids) && activeStates.active_custom_ids.length > 0;
-        const isActive = Boolean(
+        return Boolean(
           s.scalping_active ||
           s.trend_active ||
           s.ai_active ||
@@ -859,429 +1090,360 @@ console.log('[App] Environment Check:', {
           hasActiveExtended ||
           hasCustomIds
         );
-        return isActive;
       });
 
-        if (activeSettings.length === 0) {
-          if (simulationCycleCount % 10 === 0) console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] IDLE: No active bots found.`);
-          isSimulationRunning = false;
-          return;
-        }
-
-        if (simulationCycleCount % 5 === 0) {
-          console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] Processing ${activeSettings.length} truly active bot records.`);
-        }
-
-      // 3. Fetch Users only for active settings
-      const userIds = activeSettings.map(s => s.user_id);
-      const usersData: any[] = [];
-      
-      for (let i = 0; i < userIds.length; i += 50) { 
-        const chunk = userIds.slice(i, i + 50);
-        let chunkData: any[] | null = null;
-        let usersError: any = null;
-
-        for (let attempt = 1; attempt <= 2; attempt++) {
-          const { data, error } = await supabaseAdmin
-            .from('users')
-            .select('id, email, username, role, verification_status, real_balance, demo_balance, daily_profit_real, daily_profit_demo, total_profit_real, total_profit_demo, daily_trades_real, daily_trades_demo, active_account')
-            .in('id', chunk);
-
-          if (!error) {
-            chunkData = data;
-            break;
-          }
-
-          usersError = error;
-          const isTransient = error.message?.includes('timeout') || 
-                             error.message?.includes('522') ||
-                             error.code === '504' ||
-                             error.code === 'PGRST002';
-
-          if (isTransient && attempt === 1) {
-            console.warn(`[Bot-Sim] [Cycle #${simulationCycleCount}] User chunk fetch busy (Attempt 1), retrying in 3s...`);
-            await new Promise(r => setTimeout(r, 3000));
-          } else {
-            break;
+      const stillActiveIds = new Set(activeSettings.map(s => s.user_id));
+      if (needsFullScan) {
+        stillActiveIds.forEach(id => knownActiveBotUserIds.add(id));
+        for (const id of Array.from(knownActiveBotUserIds)) {
+          const lastManualTs = lastManualToggleTsByUser.get(id) || 0;
+          if (!stillActiveIds.has(id) && lastManualTs < nowMs) {
+            knownActiveBotUserIds.delete(id);
           }
         }
-
-        if (usersError) {
-          console.error(`[Bot-Sim] [Cycle #${simulationCycleCount}] Error fetching users chunk (${i}-${i+50}):`, 
-            JSON.stringify({
-              code: usersError.code,
-              message: usersError.message,
-              details: usersError.details,
-              hint: usersError.hint
-            })
-          );
-          continue; 
+      } else {
+        for (const id of Array.from(knownActiveBotUserIds)) {
+          const lastManualTs = lastManualToggleTsByUser.get(id) || 0;
+          if (!stillActiveIds.has(id) && lastManualTs < nowMs) {
+            knownActiveBotUserIds.delete(id);
+          }
         }
-        if (chunkData) usersData.push(...chunkData);
       }
 
-      if (usersData.length === 0 && userIds.length > 0) {
-        console.error('[Bot-Sim] CRITICAL: Failed to fetch any users for active bots.');
-        isSimulationRunning = false;
+      if (activeSettings.length === 0) {
+        activeUserIds = [];
         return;
       }
 
-      const usersMap = new Map();
-      usersData.forEach(u => usersMap.set(u.id, u));
-
-      console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] Processing ${activeSettings.length} active users in memory...`);
-      
-      let totalTradesInCycle = 0;
+      // 3. Process each active user inside per-user bot lock so there is zero race with toggle/instant trades
       const currentActiveUsersInCycle: string[] = [];
-      const bulkTrades: any[] = [];
-      const bulkUserUpdates: any[] = [];
-      const bulkSettingsUpdates: any[] = [];
-      const usersToStop: {userId: string, botId: string, type: string, reason: string, sessionProfit: number, goal: number, balance: number, stake: number}[] = [];
-      const usersNeedingLogs: string[] = [];
-      const pendingUpdates: any[] = [];
+      let totalTradesInCycle = 0;
+      let totalStopsInCycle = 0;
 
-      // Process all active settings in memory
-      activeSettings.forEach((settings: any) => {
-        try {
-          const user = usersMap.get(settings.user_id);
-          if (!user) return;
-          if (withdrawalInFlight.has(user.id)) return;
+      await Promise.all(activeSettings.map(async (initialSettings: any) => {
+        const userId = initialSettings.user_id;
+        if (withdrawalInFlight.has(userId)) return;
 
-          const botStats = settings.bot_stats || {};
-          const activeStates = botStats.active_states || {};
-          
-          const activeBots: {id: string, type: string}[] = [];
-          if (settings.scalping_active) activeBots.push({id: 'scalping', type: 'standard'});
-          if (settings.trend_active) activeBots.push({id: 'trend', type: 'standard'});
-          if (settings.ai_active) activeBots.push({id: 'ai', type: 'standard'});
-          if (settings.custom_active) activeBots.push({id: 'custom', type: 'custom'});
+        await withUserBotLock(userId, async () => {
+          try {
+            const [{ data: user, error: userErr }, { data: settings, error: setErr }] = await Promise.all([
+              supabaseAdmin!
+                .from('users')
+                .select('id, email, username, role, verification_status, real_balance, demo_balance, daily_profit_real, daily_profit_demo, total_profit_real, total_profit_demo, daily_trades_real, daily_trades_demo, active_account')
+                .eq('id', userId)
+                .single(),
+              supabaseAdmin!
+                .from('bot_settings')
+                .select('*')
+                .eq('user_id', userId)
+                .order('updated_at', { ascending: false })
+                .limit(1)
+                .maybeSingle()
+            ]);
 
-          const extendedBotIds = ['vortex', 'orbit', 'starlight', 'galaxy', 'nova', 'wizard1', 'wizard2'];
-          extendedBotIds.forEach(id => {
-            if (activeStates[id] === true || activeStates[id] === 'true') {
-              activeBots.push({id, type: 'standard'});
-            }
-          });
+            if (userErr || setErr || !user || !settings) return;
 
-          if (activeStates.active_custom_ids && Array.isArray(activeStates.active_custom_ids)) {
-            activeStates.active_custom_ids.forEach((id: string) => {
-              if (!activeBots.some(b => b.id === id)) {
-                activeBots.push({id, type: 'custom'});
+            const botStats = settings.bot_stats || {};
+            const activeStates = { ...(botStats.active_states || {}) };
+
+            const activeBots: { id: string; type: 'standard' | 'custom' }[] = [];
+            if (settings.scalping_active) activeBots.push({ id: 'scalping', type: 'standard' });
+            if (settings.trend_active) activeBots.push({ id: 'trend', type: 'standard' });
+            if (settings.ai_active) activeBots.push({ id: 'ai', type: 'standard' });
+            if (settings.custom_active) activeBots.push({ id: 'custom', type: 'custom' });
+
+            const extendedBotIds = ['vortex', 'orbit', 'starlight', 'galaxy', 'nova', 'wizard1', 'wizard2'];
+            extendedBotIds.forEach(id => {
+              if (activeStates[id] === true || activeStates[id] === 'true') {
+                activeBots.push({ id, type: 'standard' });
               }
             });
-          }
 
-          if (activeBots.length === 0) return;
+            if (Array.isArray(activeStates.active_custom_ids)) {
+              activeStates.active_custom_ids.forEach((id: string) => {
+                if (!activeBots.some(b => b.id === id)) {
+                  activeBots.push({ id, type: 'custom' });
+                }
+              });
+            }
 
-          currentActiveUsersInCycle.push(user.email || user.id);
-          console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] User ${user.email} has ${activeBots.length} active bots: ${activeBots.map(b => b.id).join(', ')}`);
-          
-          let userChanged = false;
-          let settingsChanged = false;
-          let updatedBotStats = { ...botStats };
-          let cycleResults: Record<string, {profit: number, trades: number}> = {};
-          let userPendingLogs: any[] = [];
-          const cycleDeltas: UserBalanceDeltaPayload = {
-            realBalanceDelta: 0,
-            demoBalanceDelta: 0,
-            totalProfitRealDelta: 0,
-            totalProfitDemoDelta: 0,
-            dailyProfitRealDelta: 0,
-            dailyProfitDemoDelta: 0,
-            dailyTradesRealDelta: 0,
-            dailyTradesDemoDelta: 0
-          };
+            if (activeBots.length === 0) {
+              knownActiveBotUserIds.delete(userId);
+              return;
+            }
 
-          for (const botToSimulate of activeBots) {
-            const botId = botToSimulate.id;
-            
-            const botConfigs = botStats.configs || {};
-            const botConfig = botConfigs[botId] || {};
-            const botStake = Number(botConfig.stake || settings.bot_stake || 10);
-            const botTargetPercentage = Number(botConfig.targetProfit || settings.target_profit_percentage || 0);
-            
+            currentActiveUsersInCycle.push(user.email || user.id);
+
             const isReal = user.active_account === 'REAL';
-            const currentDailyProfit = isReal ? (Number(user.daily_profit_real) || 0) : (Number(user.daily_profit_demo) || 0);
-            const currentBalance = isReal ? (Number(user.real_balance) || 0) : (Number(user.demo_balance) || 0);
+            let runningBalance = Math.max(0, isReal ? Number(user.real_balance || 0) : Number(user.demo_balance || 0));
+            const updatedBotStats: Record<string, any> = { ...botStats };
+            const sessionProfits: Record<string, number> = { ...(botStats.session_profits || {}) };
+            const botConfigs: Record<string, any> = { ...(botStats.configs || {}) };
+            const newLogs: any[] = [];
+            const tradesToInsert: any[] = [];
+            const stoppedInCycle: { botId: string; type: 'standard' | 'custom'; reason: string; sessionProfit: number; goal: number; balance: number; stake: number }[] = [];
 
-            const sessionStartProfits = updatedBotStats.session_start_profits || {};
-            if (sessionStartProfits[botId] === undefined) {
-              sessionStartProfits[botId] = currentDailyProfit;
-              updatedBotStats.session_start_profits = sessionStartProfits;
-              settingsChanged = true;
-            }
+            const cycleDeltas: UserBalanceDeltaPayload = {
+              realBalanceDelta: 0,
+              demoBalanceDelta: 0,
+              totalProfitRealDelta: 0,
+              totalProfitDemoDelta: 0,
+              dailyProfitRealDelta: 0,
+              dailyProfitDemoDelta: 0,
+              dailyTradesRealDelta: 0,
+              dailyTradesDemoDelta: 0
+            };
 
-            const sessionStartProfit = Number(sessionStartProfits[botId]);
-            const sessionProfit = Number((currentDailyProfit - sessionStartProfit).toFixed(2));
-            const targetProfitAmount = (botStake * botTargetPercentage) / 100;
+            const winChance = getBotWinChance(user);
 
-            const MIN_BOT_BALANCE = 10;
-            if (currentBalance < MIN_BOT_BALANCE) {
-              console.log(`[Bot-Sim] User ${user.email} bot ${botId} stopped: Balance below $${MIN_BOT_BALANCE} threshold`);
-              usersToStop.push({ userId: user.id, botId, type: botToSimulate.type, reason: 'MIN_BALANCE_THRESHOLD', sessionProfit, goal: targetProfitAmount, balance: currentBalance, stake: botStake });
-              continue;
-            }
+            for (const botToSimulate of activeBots) {
+              const botId = botToSimulate.id;
+              const botConfig = botConfigs[botId] || {};
+              const botStake = Math.max(1, Number(botConfig.stake || settings.bot_stake || 10));
+              const botTargetPercentage = Math.max(0, Number(botConfig.targetProfit || settings.target_profit_percentage || 0));
+              const targetProfitAmount = Number(((botStake * botTargetPercentage) / 100).toFixed(2));
+              const currentSessionProfit = Number(sessionProfits[botId] || 0);
 
-            if (botTargetPercentage > 0 && botStake >= 10 && sessionProfit >= targetProfitAmount) {
-              console.log(`[Bot-Sim] User ${user.email} bot ${botId} stopped: Goal reached (${sessionProfit} >= ${targetProfitAmount})`);
-              usersToStop.push({ userId: user.id, botId, type: botToSimulate.type, reason: 'PROFIT_GOAL_REACHED', sessionProfit, goal: targetProfitAmount, balance: currentBalance, stake: botStake });
-              continue;
-            }
-
-            if (currentBalance < botStake) {
-              console.log(`[Bot-Sim] User ${user.email} bot ${botId} stopped: Low balance (${currentBalance} < ${botStake})`);
-              usersToStop.push({ userId: user.id, botId, type: botToSimulate.type, reason: 'INSUFFICIENT_BALANCE', sessionProfit, goal: targetProfitAmount, balance: currentBalance, stake: botStake });
-              continue;
-            }
-
-            // 100% chance to generate trade every cycle for perfect responsiveness and consistency
-            if (true) { 
-              let winChance = 0.65; 
-              if (user.active_account === 'DEMO') winChance = 0.96;
-              else if (isAdminUser({ id: user.id, email: user.email }, user.role)) winChance = 0.98;
-              else if (user.role === 'marketer') winChance = 0.94; // > 90% as requested
-              else winChance = 0.15; // < 20% for normal users as requested
-
-              const isWin = Math.random() < winChance;
-              const baseProfitPercent = 0.02 + Math.random() * 0.08;
-              let profitAmount = isWin ? Number((botStake * baseProfitPercent).toFixed(2)) : -Number((botStake * baseProfitPercent * 0.9).toFixed(2));
-              
-              // CRITICAL SAFETY: Ensure profitAmount never makes the balance negative
-              // And respect the $10 minimum threshold immediately
-              if (currentBalance + profitAmount < 10) {
-                console.log(`[Bot-Sim] User ${user.email} trade cancelled: Result would drop balance below $10 minimum`);
-                usersToStop.push({ userId: user.id, botId, type: botToSimulate.type, reason: 'MIN_BALANCE_THRESHOLD_REACHED', sessionProfit, goal: targetProfitAmount, balance: currentBalance, stake: botStake });
+              // Only deactivate automatically when Profit Goal is hit
+              if (botTargetPercentage > 0 && targetProfitAmount > 0 && currentSessionProfit >= targetProfitAmount) {
+                stoppedInCycle.push({ botId, type: botToSimulate.type, reason: 'PROFIT_GOAL_REACHED', sessionProfit: currentSessionProfit, goal: targetProfitAmount, balance: runningBalance, stake: botStake });
                 continue;
               }
 
-              // SAFETY: Use Math.max(0, ...) as final safeguard
-              const newBalance = Math.max(0, Number((currentBalance + profitAmount).toFixed(2)));
-              const newDailyProfit = Number((currentDailyProfit + profitAmount).toFixed(2));
-              const newTotalProfit = Number(((isReal ? (Number(user.total_profit_real) || 0) : (Number(user.total_profit_demo) || 0)) + profitAmount).toFixed(2));
-              const newDailyTrades = (isReal ? (Number(user.daily_trades_real) || 0) : (Number(user.daily_trades_demo) || 0)) + 1;
+              if (runningBalance <= 0) {
+                continue;
+              }
+
+              const effectiveStake = Math.min(botStake, Math.max(1, Number(runningBalance.toFixed(2))));
+              const isWin = Math.random() < winChance;
+              const baseProfitPercent = 0.02 + Math.random() * 0.08;
+              let profitAmount = isWin
+                ? Number((effectiveStake * baseProfitPercent).toFixed(2))
+                : -Number((effectiveStake * baseProfitPercent * 0.9).toFixed(2));
+
+              // Cap single winning trade cleanly so profit lands accurately at Profit Goal
+              if (botTargetPercentage > 0 && targetProfitAmount > 0 && isWin) {
+                const remainingToGoal = Number((targetProfitAmount - currentSessionProfit).toFixed(2));
+                if (remainingToGoal >= 0.01 && profitAmount > remainingToGoal) {
+                  profitAmount = remainingToGoal;
+                }
+              }
+
+              if (runningBalance + profitAmount < 0) {
+                profitAmount = -Number(runningBalance.toFixed(2));
+              }
+
+              runningBalance = Math.max(0, Number((runningBalance + profitAmount).toFixed(2)));
+              const newSessionProfit = Number((currentSessionProfit + profitAmount).toFixed(2));
+              sessionProfits[botId] = newSessionProfit;
 
               if (isReal) {
-                user.real_balance = newBalance;
-                user.total_profit_real = newTotalProfit;
-                user.daily_profit_real = newDailyProfit;
-                user.daily_trades_real = newDailyTrades;
                 cycleDeltas.realBalanceDelta = Number(((cycleDeltas.realBalanceDelta || 0) + profitAmount).toFixed(2));
                 cycleDeltas.totalProfitRealDelta = Number(((cycleDeltas.totalProfitRealDelta || 0) + profitAmount).toFixed(2));
                 cycleDeltas.dailyProfitRealDelta = Number(((cycleDeltas.dailyProfitRealDelta || 0) + profitAmount).toFixed(2));
                 cycleDeltas.dailyTradesRealDelta = (cycleDeltas.dailyTradesRealDelta || 0) + 1;
               } else {
-                user.demo_balance = newBalance;
-                user.total_profit_demo = newTotalProfit;
-                user.daily_profit_demo = newDailyProfit;
-                user.daily_trades_demo = newDailyTrades;
                 cycleDeltas.demoBalanceDelta = Number(((cycleDeltas.demoBalanceDelta || 0) + profitAmount).toFixed(2));
                 cycleDeltas.totalProfitDemoDelta = Number(((cycleDeltas.totalProfitDemoDelta || 0) + profitAmount).toFixed(2));
                 cycleDeltas.dailyProfitDemoDelta = Number(((cycleDeltas.dailyProfitDemoDelta || 0) + profitAmount).toFixed(2));
                 cycleDeltas.dailyTradesDemoDelta = (cycleDeltas.dailyTradesDemoDelta || 0) + 1;
               }
 
-              console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] GENERATING_TRADE: User=${user.email || user.id}, Bot=${botId}, Profit=${profitAmount}`);
-
-              // Immediately update bot_stats in memory for next iteration/logs
               const currentBotStat = updatedBotStats[botId] || { profit: 0, trades: 0 };
               updatedBotStats[botId] = {
                 profit: Number(((currentBotStat.profit || 0) + profitAmount).toFixed(2)),
                 trades: (currentBotStat.trades || 0) + 1
               };
 
-              // Track results for this specific bot in this cycle
-              cycleResults[botId] = { profit: profitAmount, trades: 1 };
+              const chosenCoin = pickBotCoin(botConfig.coin);
+              const tradeIso = new Date().toISOString();
 
-              const randomCoin = CRYPTO_LIST[Math.floor(Math.random() * CRYPTO_LIST.length)];
-              userPendingLogs.unshift({
+              newLogs.unshift({
                 botId,
-                message: `Bot executed ${profitAmount >= 0 ? 'profitable' : 'defensive'} trade on ${randomCoin.symbol}: ${profitAmount >= 0 ? '+' : ''}${profitAmount.toFixed(2)} USDT`,
-                timestamp: new Date().toISOString()
+                message: `Bot executed ${profitAmount >= 0 ? 'profitable' : 'defensive'} trade on ${chosenCoin.symbol}: ${profitAmount >= 0 ? '+' : ''}${profitAmount.toFixed(2)} USDT`,
+                timestamp: tradeIso
               });
 
-              bulkTrades.push({
+              tradesToInsert.push({
                 user_id: user.id,
-                symbol: randomCoin.symbol, // Required field
-                coin: randomCoin.symbol,
-                amount: botStake,
+                symbol: chosenCoin.symbol,
+                coin: chosenCoin.symbol,
+                amount: effectiveStake,
                 type: profitAmount >= 0 ? 'BUY' : 'SELL',
                 account_type: user.active_account.toUpperCase(),
-                price: randomCoin.basePrice,
+                price: chosenCoin.basePrice,
                 profit: profitAmount,
                 status: 'CLOSED',
-                timestamp: new Date().toISOString(),
+                timestamp: tradeIso,
                 source: 'BOT'
               });
-              
-              userChanged = true;
-              settingsChanged = true;
+
               totalTradesInCycle++;
-            }
-          }
 
-          if (userChanged) {
-            bulkUserUpdates.push({
-              id: user.id,
-              deltas: cycleDeltas
-            });
-          }
-
-           if (settingsChanged) {
-            pendingUpdates.push({
-              user_id: user.id,
-              updatedBotStats,
-              cycleResults, // Track what was added this specific cycle for perfect merging
-              userPendingLogs,
-              scalping_active: settings.scalping_active,
-              trend_active: settings.trend_active,
-              ai_active: settings.ai_active,
-              custom_active: settings.custom_active
-            });
-            usersNeedingLogs.push(user.id);
-          }
-        } catch (userErr: any) {
-          console.error(`[Bot-Sim] User Memory Processing Error (${settings.user_id}):`, userErr.message || userErr);
-        }
-      });
-
-      // 3. Just-in-time Log and Stats Fetching for only the users that will be updated
-      // This prevents race conditions where the simulation overwrites user-initiated settings changes
-      const latestDataMap = new Map();
-      if (usersNeedingLogs.length > 0) {
-        for (let i = 0; i < usersNeedingLogs.length; i += 100) {
-          const chunk = usersNeedingLogs.slice(i, i + 100);
-          const { data: dbData } = await supabaseAdmin
-            .from('bot_settings')
-            .select('user_id, bot_logs, bot_stats, scalping_active, trend_active, ai_active, custom_active')
-            .in('user_id', chunk);
-          
-          dbData?.forEach(d => latestDataMap.set(d.user_id, d));
-        }
-      }
-
-      // 4. Combine and prepare Bulk Settings Updates
-      pendingUpdates.forEach(update => {
-        const latest = latestDataMap.get(update.user_id);
-        const currentLogs = latest?.bot_logs || [];
-        const mergedLogs = [...update.userPendingLogs, ...currentLogs].slice(0, 50);
-        
-        // Use the latest database stats as the base to prevent "losing" counts or overwriting UI changes
-        const currentDbStats = latest?.bot_stats || {};
-        const finalBotStats = { ...currentDbStats };
-        
-        // Add only the profit/trades generated in THIS cycle to the latest DB values
-        // update.cycleResults contains { [botId]: { profit, trades } }
-        Object.entries(update.cycleResults || {}).forEach(([botId, res]: [string, any]) => {
-          const prev = finalBotStats[botId] || { profit: 0, trades: 0 };
-          finalBotStats[botId] = {
-            profit: Number(((prev.profit || 0) + res.profit).toFixed(2)),
-            trades: (prev.trades || 0) + res.trades
-          };
-        });
-
-        // Always sync active_states and session_start_profits to match what the simulation is currently using
-        finalBotStats.active_states = {
-          ...(currentDbStats.active_states || {}),
-          ...(update.updatedBotStats.active_states || {})
-        };
-        finalBotStats.session_start_profits = {
-          ...(currentDbStats.session_start_profits || {}),
-          ...(update.updatedBotStats.session_start_profits || {})
-        };
-
-        bulkSettingsUpdates.push({
-          user_id: update.user_id,
-          bot_type: 'multi', 
-          bot_stats: finalBotStats,
-          bot_logs: mergedLogs,
-          scalping_active: latest?.scalping_active ?? update.scalping_active,
-          trend_active: latest?.trend_active ?? update.trend_active,
-          ai_active: latest?.ai_active ?? update.ai_active,
-          custom_active: latest?.custom_active ?? update.custom_active,
-          updated_at: new Date().toISOString()
-        });
-      });
-
-      // 5. Execution Phase: Batch Database Writes with sorting to prevent deadlocks
-      if (bulkTrades.length > 0) {
-        // Sort by user_id for consistent locking order
-        bulkTrades.sort((a, b) => (a.user_id > b.user_id ? 1 : -1));
-        
-        for (let i = 0; i < bulkTrades.length; i += 50) {
-          const chunk = bulkTrades.slice(i, i + 50);
-          for (let attempt = 1; attempt <= 2; attempt++) {
-            const { error } = await supabaseAdmin.from('trades').insert(chunk);
-            if (!error) {
-              console.log(`[Bot-Sim] [Cycle #${simulationCycleCount}] Successfully inserted ${chunk.length} trades.`);
-              break;
-            }
-            
-            const isTransient = error.message?.includes('timeout') || error.message?.includes('522') || error.code === '57014' || error.message?.includes('deadlock');
-            if (isTransient && attempt === 1) {
-              console.warn(`[Bot-Sim] Bulk Trades chunk failed (Attempt 1), retrying in 3s...`);
-              await new Promise(r => setTimeout(r, 3000));
-            } else {
-              console.error(`[Bot-Sim] Bulk Trades Error (Chunk ${i}):`, error.message);
-              break;
-            }
-          }
-        }
-      }
-
-      if (bulkUserUpdates.length > 0) {
-        console.log(`[Bot-Sim] Executing balance updates for ${bulkUserUpdates.length} users...`);
-        // Sort by id for consistent locking order
-        bulkUserUpdates.sort((a, b) => (a.id > b.id ? 1 : -1));
-        
-        for (const updateData of bulkUserUpdates) {
-          for (let attempt = 1; attempt <= 2; attempt++) {
-            try {
-              await applyUserBalanceDeltaSafely(updateData.id, updateData.deltas);
-              break;
-            } catch (err: any) {
-              const msg = err?.message || '';
-              const isTransient = msg.includes('timeout') || msg.includes('522') || msg.includes('deadlock');
-              if (isTransient && attempt === 1) {
-                console.warn(`[Bot-Sim] Locked user balance update failed (Attempt 1), retrying in 3s...`);
-                await new Promise(r => setTimeout(r, 3000));
-              } else {
-                console.error('[Bot-Sim] Bulk User Error:', msg);
-                break;
+              // Immediately check if this trade achieved the profit goal and stop in the exact same cycle!
+              if (botTargetPercentage > 0 && targetProfitAmount > 0 && newSessionProfit >= targetProfitAmount) {
+                stoppedInCycle.push({
+                  botId,
+                  type: botToSimulate.type,
+                  reason: 'PROFIT_GOAL_REACHED',
+                  sessionProfit: newSessionProfit,
+                  goal: targetProfitAmount,
+                  balance: runningBalance,
+                  stake: botStake
+                });
               }
             }
-          }
-        }
-      }
 
-      if (bulkSettingsUpdates.length > 0) {
-        // Sort by user_id for consistent locking order
-        bulkSettingsUpdates.sort((a, b) => (a.user_id > b.user_id ? 1 : -1));
-        
-        for (let i = 0; i < bulkSettingsUpdates.length; i += 50) {
-          const chunk = bulkSettingsUpdates.slice(i, i + 50);
-          for (let attempt = 1; attempt <= 2; attempt++) {
-            const { error } = await supabaseAdmin.from('bot_settings').upsert(chunk, { onConflict: 'user_id' });
-            if (!error) break;
+            // Apply stops cleanly to in-memory settings before single DB write
+            let scalpingActive = settings.scalping_active;
+            let trendActive = settings.trend_active;
+            let aiActive = settings.ai_active;
+            let customActive = settings.custom_active;
 
-            const isTransient = error.message?.includes('timeout') || error.message?.includes('522') || error.message?.includes('deadlock');
-            if (isTransient && attempt === 1) {
-              console.warn(`[Bot-Sim] Bulk Settings Upsert chunk failed (Attempt 1), retrying in 3s...`);
-              await new Promise(r => setTimeout(r, 3000));
-            } else {
-              console.error('[Bot-Sim] Bulk Settings Error:', error.message);
-              break;
+            for (const stop of stoppedInCycle) {
+              activeStates[stop.botId] = false;
+              if (stop.type === 'custom') {
+                activeStates.active_custom_ids = (activeStates.active_custom_ids || []).filter((id: string) => id !== stop.botId);
+              }
+              delete sessionProfits[stop.botId];
+
+              if (stop.botId === 'scalping') scalpingActive = false;
+              if (stop.botId === 'trend') trendActive = false;
+              if (stop.botId === 'ai') aiActive = false;
+              if (stop.botId === 'custom') customActive = false;
+
+              const stopMessage =
+                stop.reason === 'PROFIT_GOAL_REACHED'
+                  ? `Profit goal of $${stop.goal.toFixed(2)} reached (+$${stop.sessionProfit.toFixed(2)}). Bot stopped automatically.`
+                  : stop.reason === 'INSUFFICIENT_BALANCE'
+                    ? `Bot stopped automatically: Insufficient balance ($${stop.balance.toFixed(2)}) for $${stop.stake.toFixed(2)} stake.`
+                    : `Bot stopped automatically: Minimum balance threshold ($10.00) reached.`;
+
+              newLogs.unshift({
+                botId: stop.botId,
+                message: stopMessage,
+                timestamp: new Date().toISOString()
+              });
+              totalStopsInCycle++;
             }
+
+            updatedBotStats.active_states = activeStates;
+            updatedBotStats.configs = botConfigs;
+            updatedBotStats.session_profits = sessionProfits;
+
+            const mergedLogs = [...newLogs, ...(settings.bot_logs || [])].slice(0, 50);
+
+            let updatedUserRow: any = null;
+            let insertedTrades: any[] = [];
+
+            if (tradesToInsert.length > 0) {
+              const [uRow, tRes] = await Promise.all([
+                applyUserBalanceDeltaSafely(userId, cycleDeltas),
+                supabaseAdmin!.from('trades').insert(tradesToInsert).select('id, coin, amount, type, price, status, profit, target_profit, account_type, timestamp, duration, source')
+              ]);
+              updatedUserRow = uRow;
+              insertedTrades = Array.isArray(tRes?.data) ? tRes.data : [];
+            }
+
+            if (tradesToInsert.length > 0 || stoppedInCycle.length > 0) {
+              await supabaseAdmin!.from('bot_settings').upsert({
+                user_id: userId,
+                bot_type: 'multi',
+                bot_stats: updatedBotStats,
+                bot_logs: mergedLogs,
+                scalping_active: scalpingActive,
+                trend_active: trendActive,
+                ai_active: aiActive,
+                custom_active: customActive,
+                updated_at: new Date().toISOString()
+              }, { onConflict: 'user_id' });
+            }
+
+            if (stoppedInCycle.length > 0) {
+              const stopLogsPayload = stoppedInCycle.map(stop => ({
+                user_id: userId,
+                bot_id: stop.botId,
+                bot_name: stop.botId,
+                stop_reason: stop.reason,
+                previous_status: 'ACTIVE',
+                profit_goal: stop.goal,
+                actual_profit: stop.sessionProfit,
+                actual_balance: stop.balance,
+                min_required_balance: stop.stake,
+                is_user_initiated: false,
+                timestamp: new Date().toISOString()
+              }));
+              supabaseAdmin!.from('bot_stop_logs').insert(stopLogsPayload).then(({ error }) => {
+                if (error) console.warn('[Bot-Sim] bot_stop_logs insert warning:', error.message);
+              });
+            }
+
+            const mappedTrades = insertedTrades.map((t: any) => ({
+              id: t.id,
+              coin: t.coin,
+              amount: Number(t.amount),
+              type: t.type,
+              price: Number(t.price),
+              status: t.status,
+              profit: Number(t.profit),
+              timestamp: new Date(t.timestamp).getTime(),
+              accountType: (t.account_type || user.active_account).toUpperCase(),
+              duration: t.duration || 0,
+              source: t.source || 'BOT'
+            }));
+
+            const stillHasAnyActive = Boolean(
+              scalpingActive ||
+              trendActive ||
+              aiActive ||
+              customActive ||
+              Object.values(activeStates).some(v => v === true || v === 'true') ||
+              (Array.isArray(activeStates.active_custom_ids) && activeStates.active_custom_ids.length > 0)
+            );
+            if (!stillHasAnyActive) {
+              knownActiveBotUserIds.delete(userId);
+            }
+
+            if (tradesToInsert.length > 0 || stoppedInCycle.length > 0) {
+              pushUserRealtimeEvent(userId, 'bot-update', {
+                ts: Date.now(),
+                realBalance: Math.max(0, Number(updatedUserRow?.real_balance ?? user.real_balance ?? 0)),
+                demoBalance: Math.max(0, Number(updatedUserRow?.demo_balance ?? user.demo_balance ?? 0)),
+                totalProfitReal: Number(updatedUserRow?.total_profit_real ?? user.total_profit_real ?? 0),
+                totalProfitDemo: Number(updatedUserRow?.total_profit_demo ?? user.total_profit_demo ?? 0),
+                dailyProfitReal: Number(updatedUserRow?.daily_profit_real ?? user.daily_profit_real ?? 0),
+                dailyProfitDemo: Number(updatedUserRow?.daily_profit_demo ?? user.daily_profit_demo ?? 0),
+                dailyTradesReal: Number(updatedUserRow?.daily_trades_real ?? user.daily_trades_real ?? 0),
+                dailyTradesDemo: Number(updatedUserRow?.daily_trades_demo ?? user.daily_trades_demo ?? 0),
+                bots: {
+                  scalping: scalpingActive === true,
+                  trend: trendActive === true,
+                  ai: aiActive === true,
+                  vortex: activeStates.vortex === true || activeStates.vortex === 'true',
+                  orbit: activeStates.orbit === true || activeStates.orbit === 'true',
+                  starlight: activeStates.starlight === true || activeStates.starlight === 'true',
+                  galaxy: activeStates.galaxy === true || activeStates.galaxy === 'true',
+                  nova: activeStates.nova === true || activeStates.nova === 'true',
+                  wizard1: activeStates.wizard1 === true || activeStates.wizard1 === 'true',
+                  wizard2: activeStates.wizard2 === true || activeStates.wizard2 === 'true',
+                  custom: customActive === true
+                },
+                activeCustomBotIds: activeStates.active_custom_ids || [],
+                botConfigs,
+                botStats: updatedBotStats,
+                botLogs: mergedLogs,
+                newTrades: mappedTrades,
+                stoppedBots: stoppedInCycle
+              });
+            }
+          } catch (userErr: any) {
+            console.error(`[Bot-Sim] User Processing Error (${userId}):`, userErr?.message || userErr);
           }
-        }
-      }
+        });
+      }));
 
-      // 3. Handle Stops (Sequentially as they are rare and logic is more complex)
-      for (const stop of usersToStop) {
-        await stopBotAtomic(stop.userId, stop.botId, stop.type, stop.reason, stop.sessionProfit, stop.goal, stop.balance, stop.stake);
-      }
-
-      if (totalTradesInCycle > 0 || usersToStop.length > 0) {
-        console.log(`[Bot-Sim] CYCLE_COMPLETE: Trades: ${totalTradesInCycle}, Stops: ${usersToStop.length}, Users: ${bulkUserUpdates.length}`);
+      if (totalTradesInCycle > 0 || totalStopsInCycle > 0) {
+        console.log(`[Bot-Sim] CYCLE_COMPLETE: Trades: ${totalTradesInCycle}, Stops: ${totalStopsInCycle}, ActiveUsers: ${currentActiveUsersInCycle.length}`);
       }
       activeUserIds = currentActiveUsersInCycle;
     } catch (err) {
@@ -1291,110 +1453,140 @@ console.log('[App] Environment Check:', {
     }
   }
 
-  // Atomic stop helper to ensure consistency
-  async function stopBotAtomic(userId: string, botId: string, botType: string, reason: string, currentProfit: number, goal: number, balance: number, stake: number) {
-    if (!supabaseAdmin) return;
+  // Atomic stop helper to ensure consistency (also returns updated stats/logs/bots for instant UI sync)
+  async function stopBotAtomic(userId: string, botId: string, botType: string, reason: string, currentProfit: number, goal: number, balance: number, stake: number, suppressEvent = false) {
+    if (!supabaseAdmin) return null;
     console.log(`[Bot-Sim] BOT_STOPPED: ${botId} for user ${userId}. Reason: ${reason}`);
-    
-    // 1. Fetch current stats to preserve other bots' states
+
     let currentSettings: any = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
-      const { data, error } = await supabaseAdmin.from('bot_settings').select('bot_stats, bot_session_start_profits').eq('user_id', userId).single();
+      const { data, error } = await supabaseAdmin
+        .from('bot_settings')
+        .select('bot_stats, bot_logs, scalping_active, trend_active, ai_active, custom_active')
+        .eq('user_id', userId)
+        .order('updated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
       if (!error) {
         currentSettings = data;
         break;
       }
-      const isTransient = error.message?.includes('timeout') || error.message?.includes('522');
-      if (isTransient && attempt === 1) {
-        await new Promise(r => setTimeout(r, 2000));
-      } else {
-        break;
-      }
+      if (attempt === 1) await new Promise(r => setTimeout(r, 1000));
     }
-    
-    if (!currentSettings) return;
+
+    if (!currentSettings) return null;
 
     const botStats = currentSettings.bot_stats || {};
-    const activeStates = botStats.active_states || {};
-    const botConfigs = botStats.configs || {};
+    const activeStates = { ...(botStats.active_states || {}) };
+    const botConfigs = { ...(botStats.configs || {}) };
+    const sessionProfits = { ...(botStats.session_profits || {}) };
     const sessionStartProfits = { ...(botStats.session_start_profits || {}) };
 
-    // 2. Prepare deactivation
-    const newActiveStates = { ...activeStates, [botId]: false };
+    activeStates[botId] = false;
     if (botType === 'custom') {
-      newActiveStates.active_custom_ids = (activeStates.active_custom_ids || []).filter((id: string) => id !== botId);
+      activeStates.active_custom_ids = (activeStates.active_custom_ids || []).filter((id: string) => id !== botId);
     }
-    
-    // Reset stake to 10 for de-activated bot
-    const newBotConfigs = { ...botConfigs };
-    if (newBotConfigs[botId]) {
-      newBotConfigs[botId] = { ...newBotConfigs[botId], stake: 10 };
-    }
-    
-    // Remove from session tracking
+
+    delete sessionProfits[botId];
     delete sessionStartProfits[botId];
 
-    const newBotStats = { 
-      ...botStats, 
-      active_states: newActiveStates,
-      configs: newBotConfigs,
+    const newBotStats = {
+      ...botStats,
+      active_states: activeStates,
+      configs: botConfigs,
+      session_profits: sessionProfits,
       session_start_profits: sessionStartProfits
     };
 
+    const stopMessage =
+      reason === 'PROFIT_GOAL_REACHED'
+        ? `Profit goal of $${goal.toFixed(2)} reached (+$${currentProfit.toFixed(2)}). Bot stopped automatically.`
+        : reason === 'INSUFFICIENT_BALANCE'
+          ? `Bot stopped automatically: Insufficient balance ($${balance.toFixed(2)}) for $${stake.toFixed(2)} stake.`
+          : `Bot stopped automatically: Minimum balance threshold ($10.00) reached.`;
+
+    const newBotLogs = [
+      { botId, message: stopMessage, timestamp: new Date().toISOString() },
+      ...(currentSettings.bot_logs || [])
+    ].slice(0, 50);
+
     const updatePayload: any = {
       bot_stats: newBotStats,
+      bot_logs: newBotLogs,
       updated_at: new Date().toISOString()
     };
 
-    // Main flags deactivation
+    const nextScalping = botId === 'scalping' ? false : currentSettings.scalping_active === true;
+    const nextTrend = botId === 'trend' ? false : currentSettings.trend_active === true;
+    const nextAi = botId === 'ai' ? false : currentSettings.ai_active === true;
+    const nextCustom = botId === 'custom' ? false : currentSettings.custom_active === true;
+
     if (botId === 'scalping') updatePayload.scalping_active = false;
     if (botId === 'trend') updatePayload.trend_active = false;
     if (botId === 'ai') updatePayload.ai_active = false;
     if (botId === 'custom') updatePayload.custom_active = false;
 
-    // 3. Atomically deactivate in DB
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      const { error: stopErr } = await supabaseAdmin.from('bot_settings').update(updatePayload).eq('user_id', userId);
-      if (!stopErr) break;
-      
-      const isTransient = stopErr.message?.includes('timeout') || stopErr.message?.includes('522');
-      if (isTransient && attempt === 1) {
-        await new Promise(r => setTimeout(r, 2000));
-      } else {
-        console.error(`[Bot-Sim] Error during atomic stop update:`, stopErr);
-        break;
-      }
+    await supabaseAdmin.from('bot_settings').update(updatePayload).eq('user_id', userId);
+
+    const nextBots = buildBotsFlagsFromSettings({
+      scalping_active: nextScalping,
+      trend_active: nextTrend,
+      ai_active: nextAi,
+      custom_active: nextCustom
+    }, activeStates);
+
+    const stillActiveNow = Boolean(
+      nextScalping ||
+      nextTrend ||
+      nextAi ||
+      nextCustom ||
+      Object.values(activeStates).some(v => v === true || v === 'true') ||
+      (Array.isArray(activeStates.active_custom_ids) && activeStates.active_custom_ids.length > 0)
+    );
+    if (!stillActiveNow) {
+      knownActiveBotUserIds.delete(userId);
     }
 
-    // 4. Log the stop event
     try {
-      for (let attempt = 1; attempt <= 2; attempt++) {
-        const { error: logErr } = await supabaseAdmin.from('bot_stop_logs').insert({
-          user_id: userId,
-          bot_id: botId,
-          bot_name: botId,
-          stop_reason: reason,
-          previous_status: 'ACTIVE',
-          profit_goal: goal,
-          actual_profit: currentProfit,
-          actual_balance: balance,
-          min_required_balance: stake,
-          is_user_initiated: false,
-          timestamp: new Date().toISOString()
-        });
-        if (!logErr) break;
-
-        const isTransient = logErr.message?.includes('timeout') || logErr.message?.includes('522');
-        if (isTransient && attempt === 1) {
-          await new Promise(r => setTimeout(r, 2000));
-        } else {
-          console.error(`[Bot-Sim] Error logging bot stop:`, logErr);
-          break;
-        }
-      }
+      await supabaseAdmin.from('bot_stop_logs').insert({
+        user_id: userId,
+        bot_id: botId,
+        bot_name: botId,
+        stop_reason: reason,
+        previous_status: 'ACTIVE',
+        profit_goal: goal,
+        actual_profit: currentProfit,
+        actual_balance: balance,
+        min_required_balance: stake,
+        is_user_initiated: false,
+        timestamp: new Date().toISOString()
+      });
     } catch (err) {
       console.error(`[Bot-Sim] Exception logging bot stop:`, err);
     }
+
+    const activeCustomBotIds = activeStates.active_custom_ids || [];
+
+    if (!suppressEvent) {
+      pushUserRealtimeEvent(userId, 'bot-update', {
+        ts: Date.now(),
+        bots: nextBots,
+        activeCustomBotIds,
+        botStats: newBotStats,
+        botLogs: newBotLogs,
+        botConfigs,
+        stoppedBots: [{ botId, reason, sessionProfit: currentProfit, goal, balance }]
+      });
+    }
+
+    return {
+      bots: nextBots,
+      activeCustomBotIds,
+      botConfigs,
+      botStats: newBotStats,
+      botLogs: newBotLogs,
+      stoppedBots: [{ botId, reason, sessionProfit: currentProfit, goal, balance }]
+    };
   }
 
 // PayHero Config
@@ -3590,14 +3782,19 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
     return null;
   }
 
-  const [userRes, tradesRes, botSettingsRes, transRes, globalSettingsRes] = await Promise.all([
+  const [userRes, openTradesRes, recentTradesRes, botSettingsRes, transRes, globalSettingsRes] = await Promise.all([
     supabaseAdmin.from('users').select('*').eq('id', userId).maybeSingle(),
     supabaseAdmin
       .from('trades')
-      .select('*')
+      .select('id, coin, amount, type, price, status, profit, target_profit, account_type, timestamp, duration, source')
       .eq('user_id', userId)
-      .order('timestamp', { ascending: false })
-      .limit(100),
+      .eq('status', 'OPEN'),
+    supabaseAdmin
+      .from('trades')
+      .select('id, coin, amount, type, price, status, profit, target_profit, account_type, timestamp, duration, source')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(60),
     supabaseAdmin
       .from('bot_settings')
       .select('*')
@@ -3615,6 +3812,13 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
       .eq('id', 'global')
       .maybeSingle()
   ]);
+
+  const tradeDedupMap = new Map<string, any>();
+  (openTradesRes.data || []).forEach(t => tradeDedupMap.set(t.id, t));
+  (recentTradesRes.data || []).forEach(t => {
+    if (!tradeDedupMap.has(t.id)) tradeDedupMap.set(t.id, t);
+  });
+  const tradesData = Array.from(tradeDedupMap.values());
 
   let userData = userRes.data;
   if (userRes.error) {
@@ -3652,7 +3856,6 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
   if (!userData) return null;
 
   const transactionsData = transRes.data || [];
-  const tradesData = tradesRes.data || [];
 
   let justAutoVerified = false;
   let verificationStatus = userData.verification_status || 'not_verified';
@@ -3736,19 +3939,22 @@ async function buildClientUserState(userId: string, authUser?: { id?: string; em
       externalId: t.external_id
     }));
 
-  const incomingTrades = (tradesData || []).map((t: any) => ({
-    id: t.id,
-    coin: t.coin,
-    amount: Number(t.amount),
-    type: t.type,
-    price: Number(t.price),
-    status: t.status,
-    profit: Number(t.profit),
-    timestamp: new Date(t.timestamp).getTime(),
-    accountType: (t.account_type || 'DEMO').toUpperCase(),
-    duration: t.duration || 0,
-    source: t.source
-  }));
+  const incomingTrades = (tradesData || [])
+    .map((t: any) => ({
+      id: t.id,
+      coin: t.coin,
+      amount: Number(t.amount),
+      type: t.type,
+      price: Number(t.price),
+      status: t.status,
+      profit: Number(t.profit),
+      targetProfit: t.target_profit !== undefined && t.target_profit !== null ? Number(t.target_profit) : undefined,
+      timestamp: new Date(t.timestamp).getTime(),
+      accountType: (t.account_type || 'DEMO').toUpperCase(),
+      duration: t.duration || 0,
+      source: t.source
+    }))
+    .sort((a: any, b: any) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0));
 
   const suspStatus = await evaluateDepositSuspension(userId);
   const depositSuspendedUntil = suspStatus.suspended && suspStatus.suspendedUntil && suspStatus.suspendedUntil > Date.now()
@@ -4184,27 +4390,31 @@ router.post('/bots/config', async (req, res) => {
   if (!botId) return res.status(400).json({ error: 'Missing botId' });
 
   const finalStake = stake !== undefined ? Math.min(Math.max(1, Number(stake) || 10), 50000) : undefined;
-  const { data: existing } = await supabaseAdmin
-    .from('bot_settings')
-    .select('bot_stats')
-    .eq('user_id', authUser.id)
-    .maybeSingle();
+  const updatedConfigs = await withUserBotLock(authUser.id, async () => {
+    const { data: existing } = await supabaseAdmin!
+      .from('bot_settings')
+      .select('bot_stats')
+      .eq('user_id', authUser.id)
+      .maybeSingle();
 
-  const currentStats = existing?.bot_stats || {};
-  const updatedConfigs = {
-    ...(currentStats.configs || {}),
-    [botId]: { coin, timeframe, stake: finalStake, targetProfit }
-  };
+    const currentStats = existing?.bot_stats || {};
+    const nextConfigs = {
+      ...(currentStats.configs || {}),
+      [botId]: { coin, timeframe, stake: finalStake, targetProfit }
+    };
 
-  await supabaseAdmin.from('bot_settings').upsert({
-    user_id: authUser.id,
-    bot_type: 'multi',
-    bot_stats: {
-      ...currentStats,
-      configs: updatedConfigs
-    },
-    updated_at: new Date().toISOString()
-  }, { onConflict: 'user_id' });
+    await supabaseAdmin!.from('bot_settings').upsert({
+      user_id: authUser.id,
+      bot_type: 'multi',
+      bot_stats: {
+        ...currentStats,
+        configs: nextConfigs
+      },
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'user_id' });
+
+    return nextConfigs;
+  });
 
   return res.json({ success: true, configs: updatedConfigs });
 });
@@ -4217,37 +4427,39 @@ router.post('/bots/global-settings', async (req, res) => {
   const stake = Math.min(Math.max(1, Number(req.body?.stake) || 10), 50000);
   const targetPercentage = Number(req.body?.targetPercentage) || 0;
 
-  const { data: existing } = await supabaseAdmin
-    .from('bot_settings')
-    .select('bot_stats, bot_stake')
-    .eq('user_id', authUser.id)
-    .maybeSingle();
+  await withUserBotLock(authUser.id, async () => {
+    const { data: existing } = await supabaseAdmin!
+      .from('bot_settings')
+      .select('bot_stats, bot_stake')
+      .eq('user_id', authUser.id)
+      .maybeSingle();
 
-  const currentStats = existing?.bot_stats || {};
-  const prevStake = Number(existing?.bot_stake || 10);
-  const updatedConfigs: Record<string, any> = { ...(currentStats.configs || {}) };
+    const currentStats = existing?.bot_stats || {};
+    const prevStake = Number(existing?.bot_stake || 10);
+    const updatedConfigs: Record<string, any> = { ...(currentStats.configs || {}) };
 
-  Object.keys(updatedConfigs).forEach(botId => {
-    if (updatedConfigs[botId].stake === prevStake || !updatedConfigs[botId].stake) {
-      updatedConfigs[botId] = {
-        ...updatedConfigs[botId],
-        stake,
-        targetProfit: targetPercentage
-      };
-    }
+    Object.keys(updatedConfigs).forEach(botId => {
+      if (updatedConfigs[botId].stake === prevStake || !updatedConfigs[botId].stake) {
+        updatedConfigs[botId] = {
+          ...updatedConfigs[botId],
+          stake,
+          targetProfit: targetPercentage
+        };
+      }
+    });
+
+    await supabaseAdmin!.from('bot_settings').upsert({
+      user_id: authUser.id,
+      bot_type: 'multi',
+      bot_stake: stake,
+      target_profit_percentage: targetPercentage,
+      bot_stats: {
+        ...currentStats,
+        configs: updatedConfigs
+      },
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'user_id' });
   });
-
-  await supabaseAdmin.from('bot_settings').upsert({
-    user_id: authUser.id,
-    bot_type: 'multi',
-    bot_stake: stake,
-    target_profit_percentage: targetPercentage,
-    bot_stats: {
-      ...currentStats,
-      configs: updatedConfigs
-    },
-    updated_at: new Date().toISOString()
-  }, { onConflict: 'user_id' });
 
   return res.json({ success: true });
 });
@@ -4269,24 +4481,26 @@ router.post('/bots/import', async (req, res) => {
     createdAt: Date.now()
   };
 
-  const { data: existing } = await supabaseAdmin
-    .from('bot_settings')
-    .select('bot_stats')
-    .eq('user_id', authUser.id)
-    .maybeSingle();
+  await withUserBotLock(authUser.id, async () => {
+    const { data: existing } = await supabaseAdmin!
+      .from('bot_settings')
+      .select('bot_stats')
+      .eq('user_id', authUser.id)
+      .maybeSingle();
 
-  const currentStats = existing?.bot_stats || {};
-  const updatedCustomBots = [...(currentStats.custom_bots || []), newBot];
+    const currentStats = existing?.bot_stats || {};
+    const updatedCustomBots = [...(currentStats.custom_bots || []), newBot];
 
-  await supabaseAdmin.from('bot_settings').upsert({
-    user_id: authUser.id,
-    bot_type: 'multi',
-    bot_stats: {
-      ...currentStats,
-      custom_bots: updatedCustomBots
-    },
-    updated_at: new Date().toISOString()
-  }, { onConflict: 'user_id' });
+    await supabaseAdmin!.from('bot_settings').upsert({
+      user_id: authUser.id,
+      bot_type: 'multi',
+      bot_stats: {
+        ...currentStats,
+        custom_bots: updatedCustomBots
+      },
+      updated_at: new Date().toISOString()
+    }, { onConflict: 'user_id' });
+  });
 
   return res.json({ success: true, bot: newBot });
 });
@@ -4322,90 +4536,147 @@ router.post('/bot/toggle', async (req, res) => {
     const { botId, active, updatePayload } = req.body || {};
     if (!botId) return res.status(400).json({ error: 'Missing botId' });
 
-    const [{ data: userRow }, { data: existingRows }] = await Promise.all([
-      supabaseAdmin.from('users').select('role, active_account').eq('id', authUser.id).maybeSingle(),
-      supabaseAdmin.from('bot_settings').select('*').eq('user_id', authUser.id).order('updated_at', { ascending: false })
-    ]);
+    const toggleOutcome = await withUserBotLock(authUser.id, async () => {
+      const [{ data: userRow }, { data: existingRows }] = await Promise.all([
+        supabaseAdmin!.from('users').select('role, active_account').eq('id', authUser.id).maybeSingle(),
+        supabaseAdmin!.from('bot_settings').select('*').eq('user_id', authUser.id).order('updated_at', { ascending: false })
+      ]);
 
-    const existingList = Array.isArray(existingRows) ? existingRows : [];
-    const existing = existingList[0] || null;
-    const mergedExistingStats = existingList.length > 0 ? mergeBotStatsNotifications(existingList) : {};
+      const existingList = Array.isArray(existingRows) ? existingRows : [];
+      const existing = existingList[0] || null;
+      const mergedExistingStats = existingList.length > 0 ? mergeBotStatsNotifications(existingList) : {};
 
-    const isWizard = botId === 'wizard1' || botId === 'wizard2';
-    const isPrivileged = isAdminUser(authUser, userRow?.role) || userRow?.role === 'marketer';
+      const isWizard = botId === 'wizard1' || botId === 'wizard2';
+      const isPrivileged = isAdminUser(authUser, userRow?.role) || userRow?.role === 'marketer';
 
-    if (isWizard && active && userRow?.active_account === 'DEMO') {
-      return res.status(400).json({ error: 'Vertex bots cannot be used with Demo accounts. Please switch to a REAL account.' });
-    }
+      if (isWizard && active && userRow?.active_account === 'DEMO') {
+        return { status: 400, body: { error: 'Vertex bots cannot be used with Demo accounts. Please switch to a REAL account.' } };
+      }
 
-    const unlockedList: string[] = mergedExistingStats?.unlocked_bot_ids || [];
-    if (isWizard && active && !isPrivileged && !unlockedList.includes(botId)) {
-      return res.status(403).json({ error: 'LOCKED' });
-    }
-
-    const cleanPayload: any = {
-      user_id: authUser.id,
-      bot_type: 'multi',
-      updated_at: new Date().toISOString(),
-      bot_logs: existing?.bot_logs || []
-    };
-
-    if (updatePayload) {
-      if (updatePayload.scalping_active !== undefined) cleanPayload.scalping_active = updatePayload.scalping_active;
-      if (updatePayload.trend_active !== undefined) cleanPayload.trend_active = updatePayload.trend_active;
-      if (updatePayload.ai_active !== undefined) cleanPayload.ai_active = updatePayload.ai_active;
-      if (updatePayload.custom_active !== undefined) cleanPayload.custom_active = updatePayload.custom_active;
-
-      if (botId === 'scalping') cleanPayload.scalping_active = Boolean(active);
-      if (botId === 'trend') cleanPayload.trend_active = Boolean(active);
-      if (botId === 'ai') cleanPayload.ai_active = Boolean(active);
-      if (botId === 'custom') cleanPayload.custom_active = Boolean(active);
+      const unlockedList: string[] = mergedExistingStats?.unlocked_bot_ids || [];
+      if (isWizard && active && !isPrivileged && !unlockedList.includes(botId)) {
+        return { status: 403, body: { error: 'LOCKED' } };
+      }
 
       const existingActiveStates = mergedExistingStats?.active_states || {};
-      const payloadActiveStates = updatePayload.bot_stats?.active_states || {};
+      const existingConfigs = mergedExistingStats?.configs || {};
+      const payloadBotConfig = updatePayload?.bot_stats?.configs?.[botId];
 
-      cleanPayload.bot_stats = {
-        ...mergedExistingStats,
-        ...(updatePayload.bot_stats || {}),
-        deposit_suspension: mergedExistingStats?.deposit_suspension,
-        unlocked_bot_ids: mergedExistingStats?.unlocked_bot_ids || [],
-        custom_bots: mergedExistingStats?.custom_bots || updatePayload.bot_stats?.custom_bots || [],
-        notifications: mergedExistingStats?.notifications,
-        read_global_notifications: mergedExistingStats?.read_global_notifications,
-        read_notification_ids: mergedExistingStats?.read_notification_ids,
-        active_states: {
-          ...existingActiveStates,
-          ...payloadActiveStates,
-          [botId]: Boolean(active)
+      // Only update config for the specific botId being toggled, preserving all other bots' configs and stakes
+      const nextConfigs = payloadBotConfig
+        ? { ...existingConfigs, [botId]: payloadBotConfig }
+        : { ...existingConfigs };
+
+      const nextSessionProfits = { ...(mergedExistingStats?.session_profits || {}) };
+      if (active) {
+        nextSessionProfits[botId] = 0;
+      } else {
+        delete nextSessionProfits[botId];
+      }
+
+      // Strictly mutate ONLY the requested botId's active flag; never let a client payload overwrite other bots
+      const nextActiveStates: Record<string, any> = {
+        ...existingActiveStates,
+        [botId]: Boolean(active)
+      };
+      if (botId.startsWith('custom-')) {
+        const curIds: string[] = Array.isArray(nextActiveStates.active_custom_ids) ? nextActiveStates.active_custom_ids : [];
+        nextActiveStates.active_custom_ids = active
+          ? Array.from(new Set([...curIds, botId]))
+          : curIds.filter((id) => id !== botId);
+      }
+
+      const cleanPayload: any = {
+        user_id: authUser.id,
+        bot_type: 'multi',
+        updated_at: new Date().toISOString(),
+        bot_logs: existing?.bot_logs || [],
+        scalping_active: botId === 'scalping' ? Boolean(active) : Boolean(existing?.scalping_active),
+        trend_active: botId === 'trend' ? Boolean(active) : Boolean(existing?.trend_active),
+        ai_active: botId === 'ai' ? Boolean(active) : Boolean(existing?.ai_active),
+        custom_active: botId === 'custom' ? Boolean(active) : Boolean(existing?.custom_active),
+        bot_stats: {
+          ...mergedExistingStats,
+          configs: nextConfigs,
+          session_profits: nextSessionProfits,
+          deposit_suspension: mergedExistingStats?.deposit_suspension,
+          unlocked_bot_ids: mergedExistingStats?.unlocked_bot_ids || [],
+          custom_bots: mergedExistingStats?.custom_bots || [],
+          notifications: mergedExistingStats?.notifications,
+          read_global_notifications: mergedExistingStats?.read_global_notifications,
+          read_notification_ids: mergedExistingStats?.read_notification_ids,
+          active_states: nextActiveStates
         }
       };
-    } else {
-      if (botId === 'scalping') cleanPayload.scalping_active = Boolean(active);
-      if (botId === 'trend') cleanPayload.trend_active = Boolean(active);
-      if (botId === 'ai') cleanPayload.ai_active = Boolean(active);
-      if (botId === 'custom') cleanPayload.custom_active = Boolean(active);
 
-      const existingActiveStates = mergedExistingStats?.active_states || {};
-      cleanPayload.bot_stats = {
-        ...mergedExistingStats,
-        active_states: {
-          ...existingActiveStates,
-          [botId]: Boolean(active)
+      const { error } = existingList.length > 0
+        ? await supabaseAdmin!.from('bot_settings').update(cleanPayload).eq('user_id', authUser.id)
+        : await supabaseAdmin!.from('bot_settings').insert(cleanPayload);
+
+      if (error) throw error;
+
+      const anyActiveNow = Boolean(
+        cleanPayload.scalping_active ||
+        cleanPayload.trend_active ||
+        cleanPayload.ai_active ||
+        cleanPayload.custom_active ||
+        Object.entries(nextActiveStates).some(([k, v]) => k !== 'active_custom_ids' && (v === true || v === 'true')) ||
+        (Array.isArray(nextActiveStates.active_custom_ids) && nextActiveStates.active_custom_ids.length > 0)
+      );
+      if (anyActiveNow) {
+        knownActiveBotUserIds.add(authUser.id);
+      } else {
+        knownActiveBotUserIds.delete(authUser.id);
+      }
+
+      lastManualToggleTsByUser.set(authUser.id, Date.now());
+
+      const toggleBots = buildBotsFlagsFromSettings(cleanPayload, nextActiveStates);
+      const toggleCustomIds = nextActiveStates.active_custom_ids || [];
+
+      return {
+        status: 200,
+        body: {
+          success: true,
+          bots: toggleBots,
+          activeCustomBotIds: toggleCustomIds,
+          botConfigs: nextConfigs,
+          botStats: cleanPayload.bot_stats,
+          botLogs: cleanPayload.bot_logs
         }
       };
+    });
+
+    if (toggleOutcome.status !== 200) {
+      return res.status(toggleOutcome.status).json(toggleOutcome.body);
     }
 
-    const { error } = existingList.length > 0
-      ? await supabaseAdmin.from('bot_settings').update(cleanPayload).eq('user_id', authUser.id)
-      : await supabaseAdmin.from('bot_settings').insert(cleanPayload);
-
-    if (error) throw error;
-
+    let instantResult: any = null;
     if (active) {
-      executeInstantBotTrade(authUser.id, botId).catch(e => console.error('[API] Instant trade error:', e));
+      instantResult = await executeInstantBotTrade(authUser.id, botId);
     }
 
-    res.json({ success: true });
+    if (!active || !instantResult) {
+      pushUserRealtimeEvent(authUser.id, 'bot-update', {
+        ts: Date.now(),
+        bots: toggleOutcome.body.bots,
+        activeCustomBotIds: toggleOutcome.body.activeCustomBotIds,
+        botConfigs: toggleOutcome.body.botConfigs,
+        botStats: toggleOutcome.body.botStats,
+        botLogs: toggleOutcome.body.botLogs
+      });
+    }
+
+    return res.json({
+      success: true,
+      instantResult,
+      bots: instantResult?.bots || toggleOutcome.body.bots,
+      activeCustomBotIds: instantResult?.activeCustomBotIds || toggleOutcome.body.activeCustomBotIds,
+      botConfigs: instantResult?.botConfigs || toggleOutcome.body.botConfigs,
+      botStats: instantResult?.botStats || toggleOutcome.body.botStats,
+      botLogs: instantResult?.botLogs || toggleOutcome.body.botLogs,
+      stoppedBots: instantResult?.stoppedBots || []
+    });
   } catch (error: any) {
     console.error('[API] Bot Toggle Error:', error.message);
     res.status(500).json({ error: 'Failed to update bot status' });
@@ -4734,23 +5005,28 @@ router.post('/trades/open', async (req, res) => {
       const isMarketer = userData.role === 'marketer';
       const isMasterAdmin = isAdminUser(authUser, userData.role);
 
+      let isWin = false;
       let winChance = 0.5;
-      if (isDemo) winChance = 0.92;
-      else if (isMarketer || isMasterAdmin) winChance = 0.98;
-      else {
+      if (isMarketer || isMasterAdmin) {
+        // Marketer or Master Admin: 100% win rate on manual trades, ALWAYS ends on the green side
+        isWin = true;
+      } else if (isDemo) {
+        winChance = 0.92;
+        isWin = Math.random() < winChance;
+      } else {
         if (currentBalance < 50) winChance = 0.12;
         else if (currentBalance < 200) winChance = 0.15;
         else winChance = 0.18;
+        isWin = Math.random() < winChance;
       }
 
-      const isWin = Math.random() < winChance;
       let computedTargetProfit = 0;
       if (isWin) {
         const profitMultiplier = 0.15 + Math.random() * 0.20;
         computedTargetProfit = Number((numAmount * profitMultiplier).toFixed(2));
       } else {
-        const lossMultiplier = 0.45 + Math.random() * 0.30;
-        computedTargetProfit = Number((-numAmount * lossMultiplier).toFixed(2));
+        // When it ends on red side (loss), entire trade amount is lost (deducted from account)
+        computedTargetProfit = -numAmount;
       }
 
       const { error: balanceError } = await supabaseAdmin!.from('users').update({
@@ -4783,7 +5059,7 @@ router.post('/trades/open', async (req, res) => {
       timestamp: new Date().toISOString(),
       duration,
       source
-    }).select('id, coin, amount, type, price, status, profit, account_type, timestamp, duration, source').single();
+    }).select('id, coin, amount, type, price, status, profit, target_profit, account_type, timestamp, duration, source').single();
 
     if (tradeError) throw new Error('Trade record creation failed');
 
@@ -4804,25 +5080,38 @@ router.post('/trades/close', async (req, res) => {
 
     const { data: trade, error: tradeFetchError } = await supabaseAdmin.from('trades').select('*').eq('id', tradeId).eq('user_id', authUser.id).single();
     if (tradeFetchError || !trade) return res.status(404).json({ error: 'Trade not found' });
-    if (trade.status === 'CLOSED') return res.status(400).json({ error: 'Trade already closed' });
-
-    const { data: userData, error: userError } = await supabaseAdmin.from('users').select('real_balance, demo_balance, total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo, daily_trades_real, daily_trades_demo').eq('id', authUser.id).single();
-    if (userError || !userData) return res.status(404).json({ error: 'User not found' });
 
     const isReal = trade.account_type === 'REAL';
     const balanceField = isReal ? 'real_balance' : 'demo_balance';
-    const totalProfitField = isReal ? 'total_profit_real' : 'total_profit_demo';
-    const dailyProfitField = isReal ? 'daily_profit_real' : 'daily_profit_demo';
-    const dailyTradesField = isReal ? 'daily_trades_real' : 'daily_trades_demo';
-
     const stake = Math.max(0, Number(trade.amount) || 0);
+
+    if (trade.status === 'CLOSED') {
+      const { data: freshUser } = await supabaseAdmin.from('users').select('real_balance, demo_balance').eq('id', authUser.id).single();
+      const currentBal = Math.max(0, Number((freshUser as any)?.[balanceField] ?? 0));
+      const profit = Number(trade.profit || 0);
+      return res.json({
+        success: true,
+        alreadyClosed: true,
+        newBalance: currentBal,
+        profit,
+        stake,
+        totalPayout: Math.max(0, Number((stake + profit).toFixed(2)))
+      });
+    }
+
+    const { data: userData, error: userError } = await supabaseAdmin.from('users').select('real_balance, demo_balance, total_profit_real, total_profit_demo, daily_profit_real, daily_profit_demo, daily_trades_real, daily_trades_demo, role').eq('id', authUser.id).single();
+    if (userError || !userData) return res.status(404).json({ error: 'User not found' });
+
+    const isMarketer = userData.role === 'marketer' || isAdminUser(authUser, userData.role);
     const startMs = new Date(trade.timestamp).getTime();
     const durationMs = (Number(trade.duration) || 0) * 1000;
     const elapsedMs = Math.max(0, Date.now() - startMs);
     const serverTarget = Number(trade.target_profit ?? 0);
 
     let profit = serverTarget;
-    if (durationMs > 0 && elapsedMs < durationMs - 1500) {
+    if (isMarketer && profit <= 0) {
+      profit = Number((stake * 0.20).toFixed(2));
+    } else if (!isMarketer && durationMs > 0 && elapsedMs < durationMs - 1500) {
       const progress = Math.max(0.05, Math.min(1, elapsedMs / durationMs));
       profit = Number((serverTarget * progress).toFixed(2));
     }
@@ -4869,10 +5158,21 @@ router.post('/trades/close', async (req, res) => {
     }
 
     if (!updatedTrade || updatedTrade.length === 0) {
-      return res.status(400).json({ error: 'Trade already closed' });
+      const { data: closedTrade } = await supabaseAdmin.from('trades').select('*').eq('id', tradeId).single();
+      const { data: freshUser } = await supabaseAdmin.from('users').select('real_balance, demo_balance').eq('id', authUser.id).single();
+      const currentBal = Math.max(0, Number((freshUser as any)?.[balanceField] ?? 0));
+      const closedProfit = Number(closedTrade?.profit ?? profit);
+      return res.json({
+        success: true,
+        alreadyClosed: true,
+        newBalance: currentBal,
+        profit: closedProfit,
+        stake,
+        totalPayout: Math.max(0, Number((stake + closedProfit).toFixed(2)))
+      });
     }
 
-    const payoutDelta = Number((stake + profit).toFixed(2));
+    const payoutDelta = Math.max(0, Number((stake + profit).toFixed(2)));
     const deltaPayload: UserBalanceDeltaPayload = isReal
       ? {
           realBalanceDelta: payoutDelta,
@@ -4890,12 +5190,25 @@ router.post('/trades/close', async (req, res) => {
     const updatedUserRow = await applyUserBalanceDeltaSafely(authUser.id, deltaPayload);
     const newBalance = Math.max(0, Number(updatedUserRow?.[balanceField] ?? ((Number(userData[balanceField]) || 0) + payoutDelta)));
 
+    if (updatedUserRow) {
+      pushUserRealtimeEvent(authUser.id, 'account-update', {
+        realBalance: Math.max(0, Number(updatedUserRow.real_balance ?? 0)),
+        demoBalance: Math.max(0, Number(updatedUserRow.demo_balance ?? 0)),
+        totalProfitReal: Number(updatedUserRow.total_profit_real ?? 0),
+        totalProfitDemo: Number(updatedUserRow.total_profit_demo ?? 0),
+        dailyProfitReal: Number(updatedUserRow.daily_profit_real ?? 0),
+        dailyProfitDemo: Number(updatedUserRow.daily_profit_demo ?? 0),
+        dailyTradesReal: Number(updatedUserRow.daily_trades_real ?? 0),
+        dailyTradesDemo: Number(updatedUserRow.daily_trades_demo ?? 0)
+      });
+    }
+
     res.json({
       success: true,
       newBalance,
       profit,
       stake,
-      totalPayout: Number(Math.max(0, stake + profit).toFixed(2))
+      totalPayout: payoutDelta
     });
   } catch (err: any) {
     console.error('Trade close error:', err);

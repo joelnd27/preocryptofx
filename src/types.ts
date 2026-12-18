@@ -88,7 +88,10 @@ export interface User {
     createdAt: number;
   }>;
   activeCustomBotIds?: string[];
-  botStats?: Record<string, { profit: number, trades: number }>;
+  botStats?: {
+    session_profits?: Record<string, number>;
+    [key: string]: any;
+  };
   botLogs?: (string | BotLog)[];
   botStake?: number;
   targetProfitPercentage?: number;

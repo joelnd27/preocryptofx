@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { 
   Bot, 
@@ -160,13 +160,13 @@ export default function Bots() {
       // Use persisted config if available
       const persisted = user?.botConfigs?.[bot.id];
       
-      initial[bot.id] = { 
-        coin: persisted?.coin || (bot.type === 'trend' ? 'ETH' : bot.type === 'ai' ? 'SOL' : 'BTC'), 
-        timeframe: persisted?.timeframe || (bot.type === 'scalping' ? '1M' : '1H'),
-        stake: persisted?.stake || 10,
-        targetProfit: persisted?.targetProfit || user?.targetProfitPercentage || 0,
-        isConfigured: !!persisted
-      };
+        initial[bot.id] = { 
+          coin: persisted?.coin || (bot.type === 'trend' ? 'ETH' : bot.type === 'ai' ? 'SOL' : 'BTC'), 
+          timeframe: persisted?.timeframe || (bot.type === 'scalping' ? '1M' : '1H'),
+          stake: persisted?.stake ?? 10,
+          targetProfit: persisted?.targetProfit ?? user?.targetProfitPercentage ?? 0,
+          isConfigured: !!persisted
+        };
     });
 
     // Custom bots
@@ -176,8 +176,8 @@ export default function Bots() {
       initial[bot.id] = {
         coin: persisted?.coin || 'BTC',
         timeframe: persisted?.timeframe || '1H',
-        stake: persisted?.stake || 10,
-        targetProfit: persisted?.targetProfit || user?.targetProfitPercentage || 0,
+        stake: persisted?.stake ?? 10,
+        targetProfit: persisted?.targetProfit ?? user?.targetProfitPercentage ?? 0,
         isConfigured: !!persisted
       };
     });
@@ -197,8 +197,8 @@ export default function Bots() {
             next[id] = {
               coin: config.coin || next[id]?.coin || 'BTC',
               timeframe: config.timeframe || next[id]?.timeframe || '1M',
-              stake: config.stake || next[id]?.stake || 10,
-              targetProfit: config.targetProfit || next[id]?.targetProfit || 0,
+              stake: config.stake ?? next[id]?.stake ?? 10,
+              targetProfit: config.targetProfit ?? next[id]?.targetProfit ?? 0,
               isConfigured: true
             };
           }
@@ -277,6 +277,8 @@ export default function Bots() {
     message: '',
     type: 'info'
   });
+  const [isSyncing, setIsSyncing] = useState(false);
+  const lastStopAlertRef = useRef<{ key: string; ts: number }>({ key: '', ts: 0 });
   const [newBotConfig, setNewBotConfig] = useState({
     name: '',
     strategy: 'Scalping',
@@ -295,11 +297,51 @@ export default function Bots() {
       });
     };
 
-    window.addEventListener('trade-closed', handleTradeClosed);
-    return () => window.removeEventListener('trade-closed', handleTradeClosed);
-  }, []);
+    const handleBotStopped = (e: any) => {
+      const stops: any[] = Array.isArray(e.detail) ? e.detail : [];
+      if (stops.length === 0) return;
+      const firstStop = stops[0];
+      const dedupeKey = `${firstStop.botId}:${firstStop.reason}:${Math.round(Number(firstStop.sessionProfit || 0) * 100)}:${Math.round(Number(firstStop.balance || 0) * 100)}`;
+      const now = Date.now();
+      if (lastStopAlertRef.current.key === dedupeKey && now - lastStopAlertRef.current.ts < 4000) {
+        return;
+      }
+      lastStopAlertRef.current = { key: dedupeKey, ts: now };
 
-  const activeBotsKey = JSON.stringify(Object.entries(user?.bots || {}).filter(([_, active]) => active).map(([id]) => id).sort());
+      const botObj = [...BOTS, ...(userRef.current?.customBots || [])].find(b => b.id === firstStop.botId);
+      const botName = botObj?.name || firstStop.botId;
+
+      if (firstStop.reason === 'PROFIT_GOAL_REACHED') {
+        setAlertConfig({
+          isOpen: true,
+          title: 'Profit Goal Reached',
+          message: `${botName} hit your profit goal of $${Number(firstStop.goal || 0).toFixed(2)} (+$${Number(firstStop.sessionProfit || 0).toFixed(2)}) and stopped automatically. Current balance: $${Number(firstStop.balance || 0).toFixed(2)}.`,
+          type: 'success'
+        });
+      } else if (firstStop.reason === 'INSUFFICIENT_BALANCE') {
+        setAlertConfig({
+          isOpen: true,
+          title: 'Bot Stopped Automatically',
+          message: `${botName} stopped automatically due to insufficient balance ($${Number(firstStop.balance || 0).toFixed(2)}) for the configured stake.`,
+          type: 'warning'
+        });
+      } else {
+        setAlertConfig({
+          isOpen: true,
+          title: 'Bot Stopped Automatically',
+          message: `${botName} stopped automatically because the $10.00 minimum balance threshold was reached. Current balance: $${Number(firstStop.balance || 0).toFixed(2)}.`,
+          type: 'warning'
+        });
+      }
+    };
+
+    window.addEventListener('trade-closed', handleTradeClosed);
+    window.addEventListener('bot-stopped', handleBotStopped);
+    return () => {
+      window.removeEventListener('trade-closed', handleTradeClosed);
+      window.removeEventListener('bot-stopped', handleBotStopped);
+    };
+  }, []);
 
   const handleClosePasswordModal = () => {
     setIsPasswordModalOpen(false);
@@ -362,16 +404,6 @@ export default function Bots() {
     const currentStake = botSettings[botId]?.stake || 10;
     const isConfigured = botSettings[botId]?.isConfigured;
 
-    if (!isBotActive && !isConfigured) {
-      setAlertConfig({
-        isOpen: true,
-        title: 'Configuration Required',
-        message: `Please edit the Stake and Profit Goal for ${bot.name} before starting the bot.`,
-        type: 'warning'
-      });
-      return;
-    }
-
     if (!isBotActive && currentStake > 50000) {
       setAlertConfig({
         isOpen: true,
@@ -393,17 +425,36 @@ export default function Bots() {
     }
     
     try {
-      await toggleBot(botId as any);
-      
-      const isActivating = !isBotActive;
-      setAlertConfig({
-        isOpen: true,
-        title: isActivating ? 'Bot Activated' : 'Bot Stopped',
-        message: isActivating 
-          ? `${bot.name} is now online and processing market data.` 
-          : `${bot.name} has been safely shut down.`,
-        type: isActivating ? 'success' : 'info'
+      const cfg = botSettings[botId] || {
+        coin: 'BTC',
+        timeframe: '1M',
+        stake: 10,
+        targetProfit: 0
+      };
+      if (!isConfigured) {
+        setBotSettings(prev => ({
+          ...prev,
+          [botId]: { ...cfg, isConfigured: true }
+        }));
+      }
+      const toggleResult: any = await toggleBot(botId as any, {
+        coin: cfg.coin,
+        timeframe: cfg.timeframe,
+        stake: cfg.stake,
+        targetProfit: cfg.targetProfit
       });
+
+      if (!toggleResult?.stopped) {
+        const isActivating = !isBotActive;
+        setAlertConfig({
+          isOpen: true,
+          title: isActivating ? 'Bot Activated' : 'Bot Stopped',
+          message: isActivating 
+            ? `${bot.name} is now online and executing trades in real time.` 
+            : `${bot.name} has been safely shut down.`,
+          type: isActivating ? 'success' : 'info'
+        });
+      }
       handleClosePasswordModal();
     } catch (err: any) {
       setAlertConfig({
@@ -492,6 +543,26 @@ export default function Bots() {
     stake: 10,
     targetProfit: 0
   };
+
+  const activeBalance = user?.activeAccount === 'REAL'
+    ? Math.max(0, Number(user?.realBalance || 0))
+    : Math.max(0, Number(user?.demoBalance || 0));
+
+  const currentSessionProfit = Number(user?.botStats?.session_profits?.[selectedBot.id] ?? 0);
+  const currentGoalAmount = Number((((currentSettings.stake || 10) * (currentSettings.targetProfit || 0)) / 100).toFixed(2));
+
+  const selectedBotTradesCount = stats[selectedBot.id]?.trades || 0;
+  const metricBars = useMemo(() => {
+    const seedStr = `${selectedBot.id}-${selectedBotTradesCount}`;
+    let hash = 0;
+    for (let i = 0; i < seedStr.length; i++) {
+      hash = (hash * 31 + seedStr.charCodeAt(i)) >>> 0;
+    }
+    return Array.from({ length: 20 }).map((_, idx) => {
+      const val = ((hash + idx * 7919) % 75) + 20;
+      return `${val}%`;
+    });
+  }, [selectedBot.id, selectedBotTradesCount]);
 
   return (
     <div className="space-y-6">
@@ -619,14 +690,11 @@ export default function Bots() {
                       onClick={(e) => {
                         e.stopPropagation();
                         setSelectedBot(bot);
-                        const detailSection = document.getElementById('bot-detail-view');
-                        if (detailSection) {
-                          detailSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                        }
+                        handleToggle(bot.id);
                       }}
                       className={cn(
                         "flex-1 py-2 rounded-lg text-[9px] font-black uppercase tracking-widest flex items-center justify-center gap-1.5 transition-all",
-                        isActive ? "bg-red-500 text-white" : "bg-green-500 text-white"
+                        isActive ? "bg-red-500 hover:bg-red-600 text-white" : "bg-green-500 hover:bg-green-600 text-white"
                       )}
                     >
                       {isActive ? <Square size={10} fill="currentColor" /> : <Play size={10} fill="currentColor" />}
@@ -864,9 +932,14 @@ export default function Bots() {
             </div>
 
             <div className="space-y-2.5">
-              <h4 className="text-[9px] font-black flex items-center gap-2 uppercase tracking-widest text-slate-500">
-                <BarChart3 size={12} /> Live Metrics
-              </h4>
+              <div className="flex items-center justify-between">
+                <h4 className="text-[9px] font-black flex items-center gap-2 uppercase tracking-widest text-slate-500">
+                  <BarChart3 size={12} /> Live Metrics
+                </h4>
+                <span className="text-[9px] font-black font-mono text-slate-900 dark:text-white bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700">
+                  {user?.activeAccount || 'DEMO'}: ${activeBalance.toFixed(2)}
+                </span>
+              </div>
               
               <div className="grid grid-cols-2 gap-2">
                 {[
@@ -880,17 +953,30 @@ export default function Bots() {
                 ))}
               </div>
 
+              {(isSelectedBotActive || currentGoalAmount > 0) && (
+                <div className="bg-slate-50 dark:bg-slate-800/80 px-2.5 py-2 rounded-xl border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between text-[9px] font-mono">
+                  <span className="text-slate-500 uppercase font-black tracking-wider">Session Profit</span>
+                  <span className={cn("font-black", currentSessionProfit >= 0 ? "text-green-500" : "text-red-500")}>
+                    {currentSessionProfit >= 0 ? '+' : ''}${currentSessionProfit.toFixed(2)}
+                    {currentGoalAmount > 0 ? ` / $${currentGoalAmount.toFixed(2)}` : ''}
+                  </span>
+                </div>
+              )}
+
               <div className="flex items-center gap-1 mt-1 px-1">
                 <Clock size={8} className="text-slate-400" />
                 <p className="text-[7px] text-slate-400 font-medium italic">Statistics reset daily at 00:00 UTC</p>
               </div>
 
               <div className="h-16 bg-slate-100 dark:bg-slate-800/50 rounded-lg border border-slate-200 dark:border-slate-800 p-2 flex items-end gap-0.5">
-                {[...Array(20)].map((_, i) => (
+                {metricBars.map((height, i) => (
                   <div 
                     key={i} 
-                    className="flex-1 bg-blue-500/20 rounded-t-[1px]"
-                    style={{ height: `${20 + Math.random() * 80}%` }} 
+                    className={cn(
+                      "flex-1 rounded-t-[1px] transition-all duration-300",
+                      isSelectedBotActive ? "bg-green-500/40" : "bg-blue-500/20"
+                    )}
+                    style={{ height }} 
                   />
                 ))}
               </div>
@@ -910,11 +996,18 @@ export default function Bots() {
             </div>
             <div className="flex items-center gap-2">
               <button 
-                onClick={() => window.location.reload()}
+                onClick={async () => {
+                  setIsSyncing(true);
+                  try {
+                    await refreshData();
+                  } finally {
+                    setIsSyncing(false);
+                  }
+                }}
                 className="p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-full transition-colors text-slate-400"
                 title="Force Sync"
               >
-                <RefreshCw size={12} className={cn(isSelectedBotActive && "animate-spin-slow")} />
+                <RefreshCw size={12} className={cn((isSelectedBotActive || isSyncing) && "animate-spin-slow")} />
               </button>
               <div className="flex items-center gap-2 px-2 py-1 rounded-full border bg-blue-500/10 border-blue-500/20">
                 <span className="text-[9px] font-black uppercase tracking-widest text-blue-600 dark:text-blue-400">
@@ -936,7 +1029,7 @@ export default function Bots() {
               ) : (
                 logs.map((log, i) => {
                   const logMessage = typeof log === 'string' ? log : log.message;
-                  const logKey = typeof log === 'string' ? log + i : (log.timestamp || Date.now()) + i;
+                  const logKey = typeof log === 'string' ? `${log}-${i}` : `${log.timestamp || i}-${i}`;
                   const logTimestamp = typeof log === 'object' && log.timestamp 
                     ? `[${new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true })}] `
                     : '';

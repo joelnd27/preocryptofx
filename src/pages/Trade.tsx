@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { 
   Search, 
   ArrowRight, 
@@ -86,10 +86,87 @@ export default function Trade() {
     timestamp: number;
   } | null>(null);
 
-  // Update current time every second
+  // Update current time every 500ms for responsive trade countdown
   useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 1000);
+    const timer = setInterval(() => setCurrentTime(new Date()), 500);
     return () => clearInterval(timer);
+  }, []);
+
+  // Calculate live profit strictly converging to targetProfit and honoring marketer green-side rule
+  const calculateLiveProfit = useCallback((trade: TradeType) => {
+    if (!trade) return 0;
+    
+    const startTime = typeof trade.timestamp === 'number' ? trade.timestamp : new Date(trade.timestamp).getTime();
+    const durationMs = Math.max(1000, (trade.duration || 30) * 1000);
+    const now = Date.now();
+    const elapsed = Math.max(0, now - startTime);
+    const progress = Math.min(1, elapsed / durationMs);
+
+    const stake = Number(trade.amount) || 0;
+    const currentUser = userRef.current;
+    const isMarketerOrAdmin = currentUser?.role === 'marketer' || currentUser?.role === 'admin' || (currentUser?.email && ['josphatndungu1022@gmail.com'].includes(currentUser.email.toLowerCase()));
+
+    // Authoritative target profit set by server
+    let target = trade.targetProfit;
+    if (target === undefined || target === null) {
+      if (isMarketerOrAdmin) {
+        target = Number((stake * 0.20).toFixed(2));
+      } else {
+        target = -stake;
+      }
+    }
+
+    // Marketers / Admin trades MUST ALWAYS end on green side
+    if (isMarketerOrAdmin && target <= 0) {
+      target = Math.max(0.50, Number((stake * 0.20).toFixed(2)));
+    }
+
+    // When countdown is finished (or trade expired), return exact target profit
+    if (progress >= 1) {
+      return Number(target.toFixed(2));
+    }
+
+    // Deterministic seed based on trade ID to keep visual movement steady
+    const seed = trade.id.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
+    
+    // Stepped update every 2.5s for natural market rhythm
+    const updateStepMs = 2500;
+    const steppedElapsed = Math.floor(elapsed / updateStepMs) * updateStepMs;
+    const steppedProgress = Math.min(1, steppedElapsed / durationMs);
+
+    // Smooth oscillating market waves
+    const wave = Math.sin(steppedProgress * 14 + seed) * 0.55 + Math.cos(steppedProgress * 28 + seed * 1.4) * 0.45;
+    // Amplitude dampens to 0 as progress reaches 1.0 (converging precisely on target)
+    const dampening = Math.sin(steppedProgress * Math.PI);
+    const amplitude = stake * 0.06 * dampening;
+
+    let liveProfit = (target * steppedProgress) + (wave * amplitude);
+
+    if (target > 0) {
+      // Winning trade / Marketer:
+      // When countdown is finishing (progress >= 0.5), profit/loss should NEVER show loss (never red)
+      if (steppedProgress >= 0.5) {
+        liveProfit = Math.max(0.05, liveProfit);
+      }
+      if (steppedProgress >= 0.8) {
+        // Narrow smoothly towards target in the final 20%
+        const finalBlend = (steppedProgress - 0.8) / 0.2;
+        liveProfit = (liveProfit * (1 - finalBlend)) + (target * finalBlend);
+        liveProfit = Math.max(0.10, liveProfit);
+      }
+    } else {
+      // Losing trade (target <= 0):
+      // Steers towards -stake
+      if (steppedProgress >= 0.75) {
+        liveProfit = Math.min(-0.01, liveProfit);
+      }
+      if (steppedProgress >= 0.85) {
+        const finalBlend = (steppedProgress - 0.85) / 0.15;
+        liveProfit = (liveProfit * (1 - finalBlend)) + (target * finalBlend);
+      }
+    }
+
+    return Number(liveProfit.toFixed(2));
   }, []);
 
   // Auto-close manual trades when duration expires
@@ -108,15 +185,14 @@ export default function Trade() {
         const expiryTime = startTime + durationMs;
 
         if (now >= expiryTime) {
-          const liveProfit = calculateLiveProfit(trade);
-          closeTrade(trade.id, liveProfit);
+          closeTrade(trade.id);
         }
       });
     };
 
-    const timer = setInterval(checkExpirations, 1000);
+    const timer = setInterval(checkExpirations, 400);
     return () => clearInterval(timer);
-  }, [closeTrade]); // Removed user?.trades to prevent interval jitter
+  }, [closeTrade]);
 
   // AI Signal Generation
   useEffect(() => {
@@ -406,36 +482,6 @@ export default function Trade() {
   );
 
   const activeTrades = (user?.trades || []).filter(t => t.status === 'OPEN');
-
-  const calculateLiveProfit = (trade: TradeType) => {
-    if (!trade) return 0;
-    
-    const startTime = typeof trade.timestamp === 'number' ? trade.timestamp : new Date(trade.timestamp).getTime();
-    const durationMs = (trade.duration || 1) * 1000;
-    const now = Date.now();
-    const elapsed = now - startTime;
-
-    // STEPPED UPDATES: Instead of smooth movement, we "jump" every 3 seconds as requested
-    const updateStepMs = 3000; 
-    const steppedElapsed = Math.floor(elapsed / updateStepMs) * updateStepMs;
-    const progress = Math.min(1, steppedElapsed / durationMs);
-
-    const stake = trade.amount;
-
-    // Use a deterministic seed based on the trade ID to keep fluctuations consistent
-    const seed = trade.id.split('').reduce((acc, char) => acc + char.charCodeAt(0), 0);
-    const fluctuationScale = stake * 0.2;
-
-    const wave1 = Math.sin(progress * 12 + seed);
-    const wave2 = Math.cos(progress * 30 + seed * 1.3);
-    const wave3 = Math.sin(progress * 60 + seed * 1.7);
-
-    const noise = (wave1 * 0.5 + wave2 * 0.3 + wave3 * 0.2) * fluctuationScale;
-    const initialSpread = -stake * 0.02 * (1 - progress);
-    const liveProfit = noise + initialSpread;
-
-    return Number(liveProfit.toFixed(2));
-  };
 
   const handleUseSignal = async () => {
     if (!aiSignal) return;
@@ -818,7 +864,7 @@ export default function Trade() {
                 const timeLeft = Math.max(0, Math.ceil((startTime + (trade.duration || 0) * 1000 - Date.now()) / 1000));
                 const isExpired = timeLeft === 0;
                 const liveProfit = calculateLiveProfit(trade);
-                const payout = Number((trade.amount + liveProfit).toFixed(2));
+                const payout = Math.max(0, Number((trade.amount + liveProfit).toFixed(2)));
                 const progress = Math.min(100, (1 - timeLeft / (trade.duration || 1)) * 100);
                 
                 return (
@@ -885,15 +931,23 @@ export default function Trade() {
 
                     <div className="flex gap-2">
                       <button
-                        onClick={() => closeTrade(trade.id, liveProfit)}
+                        onClick={() => !isExpired && closeTrade(trade.id)}
+                        disabled={isExpired}
                         className={cn(
-                          "flex-1 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all",
+                          "flex-1 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all flex items-center justify-center gap-1.5",
                           isExpired 
-                            ? "bg-primary text-white" 
+                            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 cursor-wait" 
                             : "bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200"
                         )}
                       >
-                        {isExpired ? 'Collect Payout' : 'Close Early'}
+                        {isExpired ? (
+                          <>
+                            <RefreshCw size={12} className="animate-spin" />
+                            <span>Auto Settling...</span>
+                          </>
+                        ) : (
+                          'Close Early'
+                        )}
                       </button>
                     </div>
                   </div>
