@@ -1,10 +1,10 @@
 import React from 'react';
-import { CheckCircle2, AlertCircle, Info, X } from 'lucide-react';
+import { CheckCircle2, AlertCircle, AlertTriangle, Info, X } from 'lucide-react';
 import { cn } from '../lib/utils';
 
 interface AlertModalProps {
   isOpen: boolean;
-  type?: 'success' | 'error' | 'info';
+  type?: 'success' | 'error' | 'info' | 'warning';
   title?: string;
   message: string;
   onClose: () => void;
@@ -13,12 +13,14 @@ interface AlertModalProps {
 const icons = {
   success: <CheckCircle2 className="w-5 h-5 text-emerald-500" />,
   error: <AlertCircle className="w-5 h-5 text-rose-500" />,
+  warning: <AlertTriangle className="w-5 h-5 text-amber-500" />,
   info: <Info className="w-5 h-5 text-blue-500" />
 };
 
 const colors = {
   success: 'border-emerald-500/20 bg-emerald-500/5',
   error: 'border-rose-500/20 bg-rose-500/5',
+  warning: 'border-amber-500/20 bg-amber-500/5',
   info: 'border-blue-500/20 bg-blue-500/5'
 };
 

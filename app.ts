@@ -32,7 +32,7 @@ const CRYPTO_LIST = [
   { symbol: 'FIL', name: 'Filecoin', basePrice: 9 },
 ];
 
-const SERVER_ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'wren20688@gmail.com,josphatndungu1022@gmail.com,josphatndungu122@gmail.com,josphatndungu1022@gmail.com')
+const SERVER_ADMIN_EMAILS = (process.env.ADMIN_EMAILS || 'wren20688@gmail.com,josphatndungu1022@gmail.com,josphatndungu122@gmail.com')
   .split(',')
   .map(e => e.trim().toLowerCase())
   .filter(Boolean);
@@ -481,21 +481,16 @@ async function reconcileWithdrawals() {
         
         if (!updateError && updatedRows && updatedRows.length > 0) {
           console.log(`[Withdraw-Reconciler] Auto-completed withdrawal ${tx.id} for ${role} (${Math.round(ageMs/1000)}s old)`);
-          
-          // Trigger OneApp Sync for marketers if it hasn't been synced yet
+          pushUserRealtimeEvent(tx.user_id, 'account-update', { ts: Date.now() });
+
+          // Trigger OneApp Sync for marketers directly via internal helper
           if (role === 'marketer') {
-            try {
-              console.log(`[Withdraw-Reconciler] Triggering OneApp Sync for marketer withdrawal ${tx.id}`);
-              // Use a fresh fetch to the sync route to ensure the cache is checked and logging is consistent
-              const syncUrl = `http://localhost:3000/api/oneapp/sync`;
-              axios.post(syncUrl, {
-                userId: tx.user_id,
-                amount: tx.amount,
-                transactionId: tx.id
-              }).catch(e => console.warn('[Withdraw-Reconciler] OneApp sync trigger failed (silent):', e.message));
-            } catch (e) {
-              // Ignore sync trigger errors
-            }
+            console.log(`[Withdraw-Reconciler] Triggering OneApp Sync for marketer withdrawal ${tx.id}`);
+            performOneAppSync({
+              userId: tx.user_id,
+              amount: tx.amount,
+              transactionId: tx.id
+            }).catch((e: any) => console.warn('[Withdraw-Reconciler] OneApp sync failed (silent):', e?.message));
           }
         }
       }
@@ -1658,113 +1653,122 @@ if (!PREOCRYPTOFX_WEBHOOK_SECRET) {
 // API Routes
 
 
-// OneApp Marketing Sync Endpoint
+// OneApp Marketing Sync Endpoint & Shared Helper
 const syncCache = new Set<string>();
 
+async function performOneAppSync(params: {
+  userId: string;
+  amount: number | string;
+  email?: string;
+  phone?: string;
+  transactionId: string;
+}) {
+  const { userId, amount, email, phone, transactionId } = params;
+  if (!userId || !amount || !transactionId) {
+    throw new Error('Missing required fields');
+  }
+  if (syncCache.has(transactionId)) {
+    console.log(`[OneApp Sync] Duplicate request ignored for tx: ${transactionId}`);
+    return { skipped: true };
+  }
+  syncCache.add(transactionId);
+
+  try {
+    const ONEAPP_SYNC_URL = process.env.ONEAPP_SYNC_URL || 'https://shadow-app-engine.lovable.app/api/public/preocryptofx/withdrawal';
+    console.log(`[OneApp Sync] Syncing to ${ONEAPP_SYNC_URL} immediately...`);
+
+    let syncEmail = email;
+    let syncPhone = phone;
+    let isMarketer = true;
+
+    if (supabaseAdmin) {
+      try {
+        const { data: user } = await supabaseAdmin
+          .from('users')
+          .select('role, email, phone')
+          .eq('id', userId)
+          .single();
+
+        if (user) {
+          isMarketer = user.role === 'marketer';
+          syncEmail = user.email || syncEmail;
+          syncPhone = user.phone || syncPhone;
+        }
+      } catch {
+        console.warn('[OneApp Sync] Supabase check failed, using request data');
+      }
+    }
+
+    if (!isMarketer) {
+      console.log(`[OneApp Sync] User ${userId} is not a marketer. Sync aborted.`);
+      return { skipped: true };
+    }
+
+    const usdAmount = parseFloat(String(amount));
+    const kesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
+    const kesAmount = Math.round(usdAmount * kesRate);
+
+    const payload = {
+      email: syncEmail || '',
+      phone: syncPhone || '',
+      amount: kesAmount,
+      currency: 'KES',
+      reference: transactionId,
+      is_marketer: true
+    };
+
+    console.log(`[OneApp Sync] Sending ${kesAmount} KES to ${ONEAPP_SYNC_URL} (Rate: ${kesRate})`);
+
+    const signature = crypto
+      .createHmac('sha256', PREOCRYPTOFX_WEBHOOK_SECRET || 'dev-secret')
+      .update(JSON.stringify(payload))
+      .digest('hex');
+
+    const response = await axios.post(ONEAPP_SYNC_URL, payload, {
+      timeout: 15000,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Signature': signature,
+        'x-preo-signature': signature,
+        'User-Agent': 'PreoCryptoFX-Sync/1.0'
+      }
+    });
+
+    console.log(`[OneApp Sync] OneApp Response Status: ${response.status}`, response.data);
+
+    if (supabaseAdmin) {
+      await supabaseAdmin.from('transactions')
+        .update({
+          method: `Withdrawal synced to OneApp (${kesAmount} KES)`
+        })
+        .eq('id', transactionId);
+    }
+    return { skipped: false };
+  } catch (error: any) {
+    if (error.response) {
+      console.error(`[OneApp Sync] OneApp Error (${error.response.status}):`, error.response.data);
+    } else {
+      console.error(`[OneApp Sync] Sync failed:`, error.message);
+    }
+    throw error;
+  }
+}
+
 router.post(['/oneapp/sync', '/api/oneapp/sync'], async (req, res) => {
-  const { userId, amount, email, phone, transactionId } = req.body;
-  
+  const admin = await requireAdmin(req, res);
+  if (!admin) return;
+
+  const { userId, amount, email, phone, transactionId } = req.body || {};
   if (!userId || !amount || !transactionId) {
     return res.status(400).json({ error: 'Missing required fields' });
   }
 
-  // Prevent duplicate syncs for the same transaction
-  if (syncCache.has(transactionId)) {
-    console.log(`[OneApp Sync] Duplicate request ignored for tx: ${transactionId}`);
-    return res.json({ success: true, message: 'Sync already scheduled' });
-  }
-
-  syncCache.add(transactionId);
-  console.log(`[OneApp Sync] Request received:`, { userId, amount, email, phone, transactionId });
-  
-  // Perform sync immediately (Netlify functions don't support long timeouts)
-  const performSync = async () => {
-    try {
-      const ONEAPP_SYNC_URL = process.env.ONEAPP_SYNC_URL || 'https://shadow-app-engine.lovable.app/api/public/preocryptofx/withdrawal';
-      console.log(`[OneApp Sync] Syncing to ${ONEAPP_SYNC_URL} immediately...`);
-
-      let syncEmail = email;
-      let syncPhone = phone;
-      let isMarketer = true;
-
-      if (supabaseAdmin) {
-        try {
-          const { data: user } = await supabaseAdmin
-            .from('users')
-            .select('role, email, phone')
-            .eq('id', userId)
-            .single();
-          
-          if (user) {
-            isMarketer = user.role === 'marketer';
-            syncEmail = user.email || syncEmail;
-            syncPhone = user.phone || syncPhone;
-          }
-        } catch (err) {
-          console.warn('[OneApp Sync] Supabase check failed, using request data');
-        }
-      }
-
-      if (!isMarketer) {
-        console.log(`[OneApp Sync] User ${userId} is not a marketer. Sync aborted.`);
-        return;
-      }
-
-      const usdAmount = parseFloat(String(amount));
-      const kesRate = parseFloat(process.env.USD_KES_RATE || '129.58');
-      const kesAmount = Math.round(usdAmount * kesRate);
-
-      const payload = {
-        email: syncEmail || '',
-        phone: syncPhone || '',
-        amount: kesAmount, 
-        currency: 'KES',
-        reference: transactionId,
-        is_marketer: true
-      };
-
-      console.log(`[OneApp Sync] Sending ${kesAmount} KES to ${ONEAPP_SYNC_URL} (Rate: ${kesRate})`);
-      console.log(`[OneApp Sync] Payload:`, JSON.stringify(payload));
-      
-      const signature = crypto
-        .createHmac('sha256', PREOCRYPTOFX_WEBHOOK_SECRET || 'dev-secret')
-        .update(JSON.stringify(payload))
-        .digest('hex');
-
-      console.log(`[OneApp Sync] Secret used (masked): ${(PREOCRYPTOFX_WEBHOOK_SECRET || 'dev').substring(0, 3)}***`);
-
-      const response = await axios.post(ONEAPP_SYNC_URL, payload, {
-        timeout: 15000,
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Signature': signature,
-          'x-preo-signature': signature,
-          'User-Agent': 'PreoCryptoFX-Sync/1.0'
-        }
-      });
-
-      console.log(`[OneApp Sync] OneApp Response Status: ${response.status}`, response.data);
-
-      if (supabaseAdmin) {
-        await supabaseAdmin.from('transactions')
-          .update({ 
-            method: `Withdrawal synced to OneApp (${kesAmount} KES)` 
-          })
-          .eq('id', transactionId);
-      }
-    } catch (error: any) {
-      if (error.response) {
-        console.error(`[OneApp Sync] OneApp Error (${error.response.status}):`, error.response.data);
-      } else {
-        console.error(`[OneApp Sync] Sync failed:`, error.message);
-      }
-    }
-  };
-
-  // Perform sync and await it for serverless compatibility
   try {
-    await performSync();
-    return res.json({ success: true, message: 'Withdrawal sync completed successfully' });
+    const result = await performOneAppSync({ userId, amount, email, phone, transactionId });
+    return res.json({
+      success: true,
+      message: result.skipped ? 'Sync already scheduled' : 'Withdrawal sync completed successfully'
+    });
   } catch (err: any) {
     console.error(`[OneApp Sync] Route error:`, err.message);
     return res.status(500).json({ success: false, error: 'Sync failed to complete', details: err.message });
@@ -3211,12 +3215,8 @@ router.post([
           .select('id, account_type');
 
         if (updatedRows && updatedRows.length > 0) {
-          const balField = updatedRows[0].account_type === 'DEMO' ? 'demo_balance' : 'real_balance';
-          const { data: userData } = await supabaseAdmin.from('users').select(balField).eq('id', tx.user_id).single();
-          if (userData) {
-            const newBal = Math.max(0, Number((Number((userData as any)[balField] || 0) + usdToCredit).toFixed(2)));
-            await supabaseAdmin.from('users').update({ [balField]: newBal }).eq('id', tx.user_id);
-          }
+          const isDemo = updatedRows[0].account_type === 'DEMO';
+          await applyUserBalanceDeltaSafely(tx.user_id, isDemo ? { demoBalanceDelta: usdToCredit } : { realBalanceDelta: usdToCredit });
         }
       } else {
         console.log(`[PayHero Callback] Transaction ${tx.id} credited via RPC successfully.`);
@@ -3225,6 +3225,7 @@ router.post([
         }).eq('id', tx.id);
       }
       await clearDepositSuspension(tx.user_id);
+      pushUserRealtimeEvent(tx.user_id, 'account-update', { ts: Date.now() });
     } else if (isConfirmedStatus && !mpesaReceipt) {
       console.warn(`[PayHero Callback] Received success-like callback for ${tx.id} without a verified M-Pesa receipt code. Keeping pending.`);
     } else if (isFailure) {
@@ -3233,6 +3234,7 @@ router.post([
         status: 'rejected'
       }).eq('id', tx.id);
       await evaluateDepositSuspension(tx.user_id, { justFailed: true });
+      pushUserRealtimeEvent(tx.user_id, 'account-update', { ts: Date.now() });
     }
 
     return res.json({ success: true, message: 'PayHero callback handled successfully' });
@@ -3675,55 +3677,57 @@ async function writeUserBotStatsSafely(
 ): Promise<{ ok: boolean; stats?: Record<string, any>; error?: string }> {
   if (!supabaseAdmin || !userId) return { ok: false, error: 'Database unavailable' };
 
-  const { data: rows, error: fetchErr } = await supabaseAdmin
-    .from('bot_settings')
-    .select('id, bot_stats, bot_type, updated_at')
-    .eq('user_id', userId)
-    .order('updated_at', { ascending: false });
-
-  if (fetchErr) {
-    console.error('[BotSettings-Sync] Fetch error:', fetchErr.message);
-    return { ok: false, error: fetchErr.message };
-  }
-
-  const existingRows = Array.isArray(rows) ? rows : [];
-  const mergedStats = mergeBotStatsNotifications(existingRows);
-  const nextStats = updater(mergedStats);
-  if (!nextStats) {
-    return { ok: true, stats: mergedStats };
-  }
-
-  const nowIso = new Date().toISOString();
-  if (existingRows.length > 0) {
-    const { error: updateErr } = await supabaseAdmin
+  return withUserBotLock(userId, async () => {
+    const { data: rows, error: fetchErr } = await supabaseAdmin!
       .from('bot_settings')
-      .update({
-        bot_stats: nextStats,
-        updated_at: nowIso
-      })
-      .eq('user_id', userId);
+      .select('id, bot_stats, bot_type, updated_at')
+      .eq('user_id', userId)
+      .order('updated_at', { ascending: false });
 
-    if (updateErr) {
-      console.error('[BotSettings-Sync] Update error:', updateErr.message);
-      return { ok: false, error: updateErr.message };
+    if (fetchErr) {
+      console.error('[BotSettings-Sync] Fetch error:', fetchErr.message);
+      return { ok: false, error: fetchErr.message };
     }
-  } else {
-    const { error: insertErr } = await supabaseAdmin
-      .from('bot_settings')
-      .insert({
-        user_id: userId,
-        bot_type: 'multi',
-        bot_stats: nextStats,
-        updated_at: nowIso
-      });
 
-    if (insertErr) {
-      console.error('[BotSettings-Sync] Insert error:', insertErr.message);
-      return { ok: false, error: insertErr.message };
+    const existingRows = Array.isArray(rows) ? rows : [];
+    const mergedStats = mergeBotStatsNotifications(existingRows);
+    const nextStats = updater(mergedStats);
+    if (!nextStats) {
+      return { ok: true, stats: mergedStats };
     }
-  }
 
-  return { ok: true, stats: nextStats };
+    const nowIso = new Date().toISOString();
+    if (existingRows.length > 0) {
+      const { error: updateErr } = await supabaseAdmin!
+        .from('bot_settings')
+        .update({
+          bot_stats: nextStats,
+          updated_at: nowIso
+        })
+        .eq('user_id', userId);
+
+      if (updateErr) {
+        console.error('[BotSettings-Sync] Update error:', updateErr.message);
+        return { ok: false, error: updateErr.message };
+      }
+    } else {
+      const { error: insertErr } = await supabaseAdmin!
+        .from('bot_settings')
+        .insert({
+          user_id: userId,
+          bot_type: 'multi',
+          bot_stats: nextStats,
+          updated_at: nowIso
+        });
+
+      if (insertErr) {
+        console.error('[BotSettings-Sync] Insert error:', insertErr.message);
+        return { ok: false, error: insertErr.message };
+      }
+    }
+
+    return { ok: true, stats: nextStats };
+  });
 }
 
 function mergeUserNotifications(
@@ -5355,17 +5359,29 @@ router.post('/admin/update-user', async (req, res) => {
   if (!supabaseAdmin) return res.status(500).json({ error: 'Service not configured.' });
 
   try {
-    const { userId, updates } = req.body;
+    const { userId, updates } = req.body || {};
+    if (!userId) return res.status(400).json({ error: 'Missing userId' });
     const sanitizedUpdates = { ...(updates || {}) };
     if (sanitizedUpdates.real_balance !== undefined) {
-      sanitizedUpdates.real_balance = Math.max(0, Number(sanitizedUpdates.real_balance) || 0);
+      sanitizedUpdates.real_balance = Math.max(0, Number(Number(sanitizedUpdates.real_balance || 0).toFixed(2)));
     }
     if (sanitizedUpdates.demo_balance !== undefined) {
-      sanitizedUpdates.demo_balance = Math.max(0, Number(sanitizedUpdates.demo_balance) || 0);
+      sanitizedUpdates.demo_balance = Math.max(0, Number(Number(sanitizedUpdates.demo_balance || 0).toFixed(2)));
     }
 
-    const { data, error } = await supabaseAdmin.from('users').update(sanitizedUpdates).eq('id', userId).select().single();
-    if (error) throw error;
+    const hasBalanceEdit = sanitizedUpdates.real_balance !== undefined || sanitizedUpdates.demo_balance !== undefined;
+    const performUpdate = async () => {
+      const { data, error } = await supabaseAdmin!.from('users').update(sanitizedUpdates).eq('id', userId).select().single();
+      if (error) throw error;
+      return data;
+    };
+
+    const data = hasBalanceEdit ? await withUserBalanceLock(userId, performUpdate) : await performUpdate();
+    pushUserRealtimeEvent(userId, 'account-update', {
+      realBalance: data.real_balance,
+      demoBalance: data.demo_balance,
+      ts: Date.now()
+    });
     res.json(data);
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -5493,15 +5509,13 @@ router.post('/admin/transactions/status', async (req, res) => {
           .not('status', 'in', '("completed","success","successful")')
           .select('id, account_type');
         if (updatedRows && updatedRows.length > 0) {
-          const balField = updatedRows[0].account_type === 'DEMO' ? 'demo_balance' : 'real_balance';
-          const { data: userData } = await supabaseAdmin.from('users').select(balField).eq('id', trans.user_id).single();
-          if (userData) {
-            const newBal = Math.max(0, Number((Number((userData as any)[balField] || 0) + Number(trans.amount)).toFixed(2)));
-            await supabaseAdmin.from('users').update({ [balField]: newBal }).eq('id', trans.user_id);
-          }
+          const isDemo = updatedRows[0].account_type === 'DEMO';
+          const amt = Math.max(0, Number(trans.amount) || 0);
+          await applyUserBalanceDeltaSafely(trans.user_id, isDemo ? { demoBalanceDelta: amt } : { realBalanceDelta: amt });
         }
       }
       await clearDepositSuspension(trans.user_id);
+      pushUserRealtimeEvent(trans.user_id, 'account-update', { ts: Date.now() });
       return res.json({ success: true });
     }
 
@@ -5517,14 +5531,16 @@ router.post('/admin/transactions/status', async (req, res) => {
     }
 
     if (status === 'rejected' && trans.type === 'WITHDRAW') {
-      await supabaseAdmin.rpc('increment_balance', {
-        user_id: trans.user_id,
-        amount: Number(trans.amount)
-      });
+      const refundAmount = Math.max(0, Number(trans.amount) || 0);
+      if (refundAmount > 0) {
+        const isDemo = String(trans.account_type || 'REAL').toUpperCase() === 'DEMO';
+        await applyUserBalanceDeltaSafely(trans.user_id, isDemo ? { demoBalanceDelta: refundAmount } : { realBalanceDelta: refundAmount });
+      }
     } else if (status === 'rejected' && trans.type === 'DEPOSIT') {
       await evaluateDepositSuspension(trans.user_id, { justFailed: true });
     }
 
+    pushUserRealtimeEvent(trans.user_id, 'account-update', { ts: Date.now() });
     return res.json({ success: true });
   } catch (error: any) {
     return res.status(500).json({ error: error.message });
@@ -5632,15 +5648,13 @@ router.post('/admin/credit-user', async (req, res) => {
           .select('id, account_type');
 
         if (updatedRows && updatedRows.length > 0) {
-          const balField = updatedRows[0].account_type === 'DEMO' ? 'demo_balance' : 'real_balance';
-          const { data: userData } = await supabaseAdmin.from('users').select(balField).eq('id', userId).single();
-          if (userData) {
-            const newBalance = Math.max(0, Number((Number((userData as any)[balField] || 0) + Number(amount)).toFixed(2)));
-            await supabaseAdmin.from('users').update({ [balField]: newBalance }).eq('id', userId);
-          }
+          const isDemo = updatedRows[0].account_type === 'DEMO';
+          const amt = Math.max(0, Number(amount) || 0);
+          await applyUserBalanceDeltaSafely(userId, isDemo ? { demoBalanceDelta: amt } : { realBalanceDelta: amt });
         }
       }
       await clearDepositSuspension(userId);
+      pushUserRealtimeEvent(userId, 'account-update', { ts: Date.now() });
     } else {
       const { data: newTx, error: insertError } = await supabaseAdmin.from('transactions').insert({
         user_id: userId,
@@ -5653,12 +5667,17 @@ router.post('/admin/credit-user', async (req, res) => {
       }).select().single();
 
       if (!insertError && newTx) {
-        await supabaseAdmin.rpc('increment_balance_v2', {
+        const { error: rpcError } = await supabaseAdmin.rpc('increment_balance_v2', {
           t_id: newTx.id,
           u_id: userId,
           amount: Number(amount)
         });
+        if (rpcError) {
+          await supabaseAdmin.from('transactions').update({ status: 'completed' }).eq('id', newTx.id);
+          await applyUserBalanceDeltaSafely(userId, { realBalanceDelta: Math.max(0, Number(amount) || 0) });
+        }
         await clearDepositSuspension(userId);
+        pushUserRealtimeEvent(userId, 'account-update', { ts: Date.now() });
       }
     }
 
@@ -5782,6 +5801,7 @@ router.post('/admin/notifications/send', async (req, res) => {
     return res.status(400).json({ error: 'Missing required notification fields' });
   }
   await addUserNotification(userId, { title, message, type });
+  pushUserRealtimeEvent(userId, 'account-update', { ts: Date.now() });
   return res.json({ success: true });
 });
 
@@ -5855,6 +5875,10 @@ router.post('/admin/notifications/broadcast', async (req, res) => {
     return res.status(500).json({ error: 'Failed to broadcast notification.' });
   }
 
+  for (const uid of sseClientsByUser.keys()) {
+    pushUserRealtimeEvent(uid, 'account-update', { ts: Date.now() });
+  }
+
   return res.json({ success: true, notification: newEntry, notifications: nextBroadcasts });
 });
 
@@ -5889,6 +5913,10 @@ router.delete('/admin/notifications/broadcast/:id', async (req, res) => {
 
   if (error) {
     return res.status(500).json({ error: 'Failed to delete broadcast notification.' });
+  }
+
+  for (const uid of sseClientsByUser.keys()) {
+    pushUserRealtimeEvent(uid, 'account-update', { ts: Date.now() });
   }
 
   return res.json({ success: true, notifications: nextBroadcasts });

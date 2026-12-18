@@ -23,12 +23,15 @@ import {
   AlertTriangle,
   Info
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { useStore } from '../context/StoreContext';
 import { formatCurrency, cn } from '../lib/utils';
+import AlertModal from '../components/AlertModal';
 
 type AdminTab = 'users' | 'deposits' | 'copy-traders' | 'notifications';
 
 export default function AdminPanel() {
+  const navigate = useNavigate();
   const { user, getAllUsers, getGlobalStats, updateUserBalance, updateUserRole, updateUserVerificationStatus, getAllTransactions, updateTransactionStatus, checkPaymentStatus, copyTraders, updateCopyTrader, deleteCopyTrader, globalWizardPassword, globalWizard2Password, updateGlobalWizardPasswords, getGlobalNotifications, broadcastNotification, deleteGlobalNotification } = useStore();
   const [users, setUsers] = useState<any[]>([]);
   const [referralCounts, setReferralCounts] = useState<Record<string, number>>({});
@@ -47,6 +50,29 @@ export default function AdminPanel() {
   const [notifType, setNotifType] = useState<'info' | 'warning' | 'success' | 'alert'>('info');
   const [sendingBroadcast, setSendingBroadcast] = useState(false);
   const [broadcastFeedback, setBroadcastFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [alertConfig, setAlertConfig] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    type: 'success' | 'error' | 'info' | 'warning';
+  }>({ isOpen: false, title: '', message: '', type: 'info' });
+  const [confirmDialog, setConfirmDialog] = useState<{
+    isOpen: boolean;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [editingTrader, setEditingTrader] = useState<{
+    id: string;
+    name: string;
+    winRate: string;
+    totalProfit: string;
+    followers: string;
+    minInvestment: string;
+    password: string;
+  } | null>(null);
+  const [savingTrader, setSavingTrader] = useState(false);
 
   useEffect(() => {
     const isAdmin = user?.role === 'admin';
@@ -166,15 +192,38 @@ export default function AdminPanel() {
     }
   };
 
-  const handleUpdateTransaction = async (id: string, status: 'completed' | 'rejected') => {
-    if (status === 'rejected') {
-      const confirm = window.confirm("Are you sure you want to reject this transaction?");
-      if (!confirm) return;
-    }
+  const executeTransactionStatusUpdate = async (id: string, status: 'completed' | 'rejected') => {
     const success = await updateTransactionStatus(id, status);
     if (success) {
       loadData();
+      setAlertConfig({
+        isOpen: true,
+        title: status === 'completed' ? 'Transaction Approved' : 'Transaction Rejected',
+        message: `Transaction has been marked as ${status}.`,
+        type: status === 'completed' ? 'success' : 'info'
+      });
+    } else {
+      setAlertConfig({
+        isOpen: true,
+        title: 'Update Failed',
+        message: 'Could not update transaction status.',
+        type: 'error'
+      });
     }
+  };
+
+  const handleUpdateTransaction = (id: string, status: 'completed' | 'rejected') => {
+    if (status === 'rejected') {
+      setConfirmDialog({
+        isOpen: true,
+        title: 'Reject Transaction',
+        message: 'Are you sure you want to reject this transaction?',
+        confirmLabel: 'Reject',
+        onConfirm: () => executeTransactionStatusUpdate(id, 'rejected')
+      });
+      return;
+    }
+    executeTransactionStatusUpdate(id, status);
   };
 
   const handleUpdateRole = async (userId: string, role: 'user' | 'marketer' | 'admin') => {
@@ -242,13 +291,13 @@ export default function AdminPanel() {
         </div>
         <div className="flex items-center gap-3">
           <button
-            onClick={() => window.location.href = '/dashboard'}
+            onClick={() => navigate('/dashboard')}
             className="px-4 py-2.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 rounded-xl font-bold text-xs hover:bg-slate-200 dark:hover:bg-slate-700 transition-all flex items-center gap-2"
           >
             <ArrowLeft size={16} /> Exit to Dashboard
           </button>
           <button 
-            onClick={loadData}
+            onClick={() => loadData(search || undefined)}
             disabled={loading}
             className="p-2.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 rounded-xl hover:bg-slate-200 dark:hover:bg-slate-700 transition-all disabled:opacity-50"
           >
@@ -457,9 +506,13 @@ export default function AdminPanel() {
                               <span className="text-[8px] text-slate-300">|</span>
                               <button 
                                 onClick={() => {
-                                  if (window.confirm("Reject this verification?")) {
-                                    handleUpdateVerification(u.id, 'rejected');
-                                  }
+                                  setConfirmDialog({
+                                    isOpen: true,
+                                    title: 'Reject Verification',
+                                    message: `Reject verification documents for ${u.username || u.email}?`,
+                                    confirmLabel: 'Reject',
+                                    onConfirm: () => handleUpdateVerification(u.id, 'rejected')
+                                  });
                                 }}
                                 className="text-[8px] font-bold text-red-500 hover:underline"
                               >
@@ -547,7 +600,7 @@ export default function AdminPanel() {
                   ))}
                   {filteredUsers.length === 0 && (
                     <tr>
-                      <td colSpan={5} className="px-6 py-20 text-center text-slate-500">
+                      <td colSpan={6} className="px-6 py-20 text-center text-slate-500">
                         <div className="flex flex-col items-center gap-2 opacity-50">
                           <Users size={40} />
                           <p className="text-sm font-medium">No users found in the system</p>
@@ -868,39 +921,16 @@ export default function AdminPanel() {
                       <td className="px-4 py-4 text-right">
                         <div className="flex items-center justify-end gap-2">
                           <button 
-                            onClick={async () => {
-                              const newName = window.prompt("Enter new name:", t.name);
-                              if (newName === null) return;
-                              
-                              const newWinRateStr = window.prompt("Enter new win rate:", t.winRate.toString());
-                              if (newWinRateStr === null) return;
-                              const newWinRate = parseFloat(newWinRateStr);
-                              
-                              const newProfitStr = window.prompt("Enter new total profit:", t.totalProfit.toString());
-                              if (newProfitStr === null) return;
-                              const newProfit = parseFloat(newProfitStr);
-                              
-                              const newFollowersStr = window.prompt("Enter new followers:", t.followers.toString());
-                              if (newFollowersStr === null) return;
-                              const newFollowers = parseInt(newFollowersStr);
-                              
-                              const newMinInvStr = window.prompt("Enter new min investment:", t.minInvestment.toString());
-                              if (newMinInvStr === null) return;
-                              const newMinInv = parseFloat(newMinInvStr);
-                              
-                              const newPass = window.prompt("Enter new access password (leave empty for none):", t.password || "");
-                              if (newPass === null) return;
-
-                              await updateCopyTrader(t.id, {
-                                name: newName || t.name,
-                                winRate: isNaN(newWinRate) ? t.winRate : newWinRate,
-                                totalProfit: isNaN(newProfit) ? t.totalProfit : newProfit,
-                                followers: isNaN(newFollowers) ? t.followers : newFollowers,
-                                minInvestment: isNaN(newMinInv) ? t.minInvestment : newMinInv,
-                                password: newPass
+                            onClick={() => {
+                              setEditingTrader({
+                                id: t.id,
+                                name: t.name || '',
+                                winRate: String(t.winRate ?? 0),
+                                totalProfit: String(t.totalProfit ?? 0),
+                                followers: String(t.followers ?? 0),
+                                minInvestment: String(t.minInvestment ?? 0),
+                                password: t.password || ''
                               });
-                              
-                              alert("Profile updated successfully");
                             }}
                             className="p-1.5 bg-blue-500/10 text-blue-500 rounded-lg hover:bg-blue-500 hover:text-white transition-all"
                             title="Edit Stats & Password"
@@ -908,15 +938,31 @@ export default function AdminPanel() {
                             <Edit2 size={14} />
                           </button>
                           <button 
-                            onClick={async () => {
-                              if (window.confirm(`Are you sure you want to PERMANENTLY delete ${t.name}? This cannot be undone.`)) {
-                                try {
-                                  await deleteCopyTrader(t.id);
-                                  alert("Trader deleted successfully");
-                                } catch {
-                                  alert("Failed to delete trader profile.");
+                            onClick={() => {
+                              setConfirmDialog({
+                                isOpen: true,
+                                title: 'Delete Copy Trader',
+                                message: `Are you sure you want to permanently delete ${t.name}? This cannot be undone.`,
+                                confirmLabel: 'Delete',
+                                onConfirm: async () => {
+                                  try {
+                                    await deleteCopyTrader(t.id);
+                                    setAlertConfig({
+                                      isOpen: true,
+                                      title: 'Trader Deleted',
+                                      message: `${t.name} was deleted successfully.`,
+                                      type: 'success'
+                                    });
+                                  } catch {
+                                    setAlertConfig({
+                                      isOpen: true,
+                                      title: 'Delete Failed',
+                                      message: 'Failed to delete trader profile.',
+                                      type: 'error'
+                                    });
+                                  }
                                 }
-                              }
+                              });
                             }}
                             className="p-1.5 bg-red-500/10 text-red-500 rounded-lg hover:bg-red-500 hover:text-white transition-all"
                             title="Delete Permanently"
@@ -933,6 +979,194 @@ export default function AdminPanel() {
           
         </div>
       </div>
+
+      {/* Edit Copy Trader Modal */}
+      {editingTrader && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center p-4">
+          <div
+            onClick={() => !savingTrader && setEditingTrader(null)}
+            className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
+          />
+          <div className="relative w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-2xl space-y-5">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">Edit Copy Trader</h3>
+              <button
+                type="button"
+                onClick={() => !savingTrader && setEditingTrader(null)}
+                className="p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!editingTrader) return;
+                setSavingTrader(true);
+                try {
+                  const winRate = parseFloat(editingTrader.winRate);
+                  const totalProfit = parseFloat(editingTrader.totalProfit);
+                  const followers = parseInt(editingTrader.followers, 10);
+                  const minInvestment = parseFloat(editingTrader.minInvestment);
+                  await updateCopyTrader(editingTrader.id, {
+                    name: editingTrader.name.trim() || undefined,
+                    winRate: isNaN(winRate) ? undefined : winRate,
+                    totalProfit: isNaN(totalProfit) ? undefined : totalProfit,
+                    followers: isNaN(followers) ? undefined : followers,
+                    minInvestment: isNaN(minInvestment) ? undefined : minInvestment,
+                    password: editingTrader.password
+                  });
+                  setEditingTrader(null);
+                  setAlertConfig({
+                    isOpen: true,
+                    title: 'Profile Updated',
+                    message: 'Copy trader profile updated successfully.',
+                    type: 'success'
+                  });
+                } catch {
+                  setAlertConfig({
+                    isOpen: true,
+                    title: 'Update Failed',
+                    message: 'Could not save copy trader updates.',
+                    type: 'error'
+                  });
+                } finally {
+                  setSavingTrader(false);
+                }
+              }}
+              className="space-y-4"
+            >
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Display Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editingTrader.name}
+                  onChange={(e) => setEditingTrader({ ...editingTrader, name: e.target.value })}
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Win Rate (%)</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={editingTrader.winRate}
+                    onChange={(e) => setEditingTrader({ ...editingTrader, winRate: e.target.value })}
+                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Followers</label>
+                  <input
+                    type="number"
+                    value={editingTrader.followers}
+                    onChange={(e) => setEditingTrader({ ...editingTrader, followers: e.target.value })}
+                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Total Profit ($)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={editingTrader.totalProfit}
+                    onChange={(e) => setEditingTrader({ ...editingTrader, totalProfit: e.target.value })}
+                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Min. Investment ($)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    value={editingTrader.minInvestment}
+                    onChange={(e) => setEditingTrader({ ...editingTrader, minInvestment: e.target.value })}
+                    className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Access Password</label>
+                <input
+                  type="text"
+                  value={editingTrader.password}
+                  onChange={(e) => setEditingTrader({ ...editingTrader, password: e.target.value })}
+                  placeholder="Leave empty for no password"
+                  className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-xs font-bold font-mono"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={savingTrader}
+                  onClick={() => setEditingTrader(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingTrader}
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
+                >
+                  {savingTrader ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Modal */}
+      {confirmDialog?.isOpen && (
+        <div className="fixed inset-0 z-[130] flex items-center justify-center p-4">
+          <div
+            onClick={() => setConfirmDialog(null)}
+            className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
+          />
+          <div className="relative w-full max-w-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-500/10 text-red-500 flex items-center justify-center shrink-0">
+                <AlertTriangle size={20} />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">{confirmDialog.title}</h3>
+                <p className="text-xs text-slate-500 mt-1">{confirmDialog.message}</p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDialog(null)}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const fn = confirmDialog.onConfirm;
+                  setConfirmDialog(null);
+                  await fn();
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-red-600 hover:bg-red-700 text-white"
+              >
+                {confirmDialog.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <AlertModal
+        isOpen={alertConfig.isOpen}
+        onClose={() => setAlertConfig((prev) => ({ ...prev, isOpen: false }))}
+        title={alertConfig.title}
+        message={alertConfig.message}
+        type={alertConfig.type}
+      />
     </div>
   );
 }

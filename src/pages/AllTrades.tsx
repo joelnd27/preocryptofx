@@ -203,7 +203,7 @@ export default function AllTrades() {
             })}
               {filteredTrades.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="px-6 py-20 text-center">
+                  <td colSpan={9} className="px-6 py-20 text-center">
                     <div className="flex flex-col items-center justify-center text-slate-500">
                       <Activity size={48} className="mb-4 opacity-20" />
                       <p className="text-lg font-bold">No trades found</p>

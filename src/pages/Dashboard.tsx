@@ -247,7 +247,7 @@ export default function Dashboard() {
               <div className="flex flex-wrap justify-center gap-2 mt-3">
                 {marketShareData.map((item, i) => (
                   <div key={i} className="flex items-center gap-1">
-                    <div className="w-1 h-1 rounded-full" style={{ backgroundColor: item.color  }} />);
+                    <div className="w-1 h-1 rounded-full" style={{ backgroundColor: item.color }} />
                     <span className="text-[8px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-tight">{item.name}</span>
                   </div>
                 ))}

@@ -121,9 +121,28 @@ export default function Transactions() {
     }
   }, [location.state]);
 
+  const copyWalletAddress = async (address: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(address);
+      setAlertConfig({
+        isOpen: true,
+        title: 'Address Copied',
+        message: `${label} deposit address copied to clipboard.`,
+        type: 'success'
+      });
+    } catch {
+      setAlertConfig({
+        isOpen: true,
+        title: 'Copy Failed',
+        message: 'Could not copy automatically. Please copy the address manually.',
+        type: 'warning'
+      });
+    }
+  };
+
   // Automatically detect when a pending transaction is completed or rejected via real-time sync
   useEffect(() => {
-    if ((paymentStatus === 'WAITING' || paymentStatus === 'VERIFYING') && user?.transactions && currentTxRef) {
+    if (paymentStatus === 'VERIFYING' && user?.transactions && currentTxRef) {
       // Find the specific transaction we are waiting for by ID, externalId, or method match
       const targetTx = user.transactions.find(t => 
         t.externalId === currentTxRef || 
@@ -619,7 +638,7 @@ export default function Transactions() {
                   ))}
                   {filteredTransactions.length === 0 && (
                     <tr>
-                      <td colSpan={6} className="px-6 py-12 text-center text-slate-500">
+                      <td colSpan={4} className="px-6 py-12 text-center text-slate-500">
                         <div className="flex flex-col items-center gap-2 opacity-50">
                           <History size={32} />
                           <p className="text-sm font-medium">No records found</p>
@@ -971,21 +990,21 @@ export default function Transactions() {
                               <label className="text-[9px] font-bold text-slate-500 uppercase">BTC (BEP20) Address</label>
                               <div className="flex items-center gap-2">
                                 <input readOnly value="0xcc6371a1f224ac0e655b6c787be086444be2f674" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg py-1.5 px-3 text-[10px] flex-1 font-mono" />
-                                <button type="button" onClick={() => { navigator.clipboard.writeText('0xcc6371a1f224ac0e655b6c787be086444be2f674'); alert('Address copied!'); }} className="p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center"><CheckCircle2 size={12} /></button>
+                                <button type="button" onClick={() => copyWalletAddress('0xcc6371a1f224ac0e655b6c787be086444be2f674', 'BTC (BEP20)')} className="p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center"><CheckCircle2 size={12} /></button>
                               </div>
                             </div>
                             <div className="space-y-2">
                               <label className="text-[9px] font-bold text-slate-500 uppercase">ETH (ERC20) Address</label>
                               <div className="flex items-center gap-2">
                                 <input readOnly value="0xcc6371a1f224ac0e655b6c787be086444be2f674" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg py-1.5 px-3 text-[10px] flex-1 font-mono" />
-                                <button type="button" onClick={() => { navigator.clipboard.writeText('0xcc6371a1f224ac0e655b6c787be086444be2f674'); alert('Address copied!'); }} className="p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center"><CheckCircle2 size={12} /></button>
+                                <button type="button" onClick={() => copyWalletAddress('0xcc6371a1f224ac0e655b6c787be086444be2f674', 'ETH (ERC20)')} className="p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center"><CheckCircle2 size={12} /></button>
                               </div>
                             </div>
                             <div className="space-y-2">
                               <label className="text-[9px] font-bold text-slate-500 uppercase">USDT (TRC20) Address</label>
                               <div className="flex items-center gap-2">
                                 <input readOnly value="TUmex3LPfRF8Zjbx8DUw6XS7YFdmuoXKuz" className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg py-1.5 px-3 text-[10px] flex-1 font-mono" />
-                                <button type="button" onClick={() => { navigator.clipboard.writeText('TUmex3LPfRF8Zjbx8DUw6XS7YFdmuoXKuz'); alert('Address copied!'); }} className="p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center"><CheckCircle2 size={12} /></button>
+                                <button type="button" onClick={() => copyWalletAddress('TUmex3LPfRF8Zjbx8DUw6XS7YFdmuoXKuz', 'USDT (TRC20)')} className="p-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 flex items-center justify-center"><CheckCircle2 size={12} /></button>
                               </div>
                             </div>
                           </div>

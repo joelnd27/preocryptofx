@@ -173,7 +173,7 @@ export default function Profile() {
             <p className="text-slate-500 dark:text-slate-300 mb-6">{user?.email}</p>
             <div className="flex flex-wrap justify-center md:justify-start gap-4">
               <div className="px-4 py-2 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300">
-                Member since: <span className="text-slate-900 dark:text-white">April 2026</span>
+                Member since: <span className="text-slate-900 dark:text-white">{user?.createdAt ? new Date(user.createdAt).toLocaleDateString('en-US', { month: 'long', year: 'numeric' }) : 'Member'}</span>
               </div>
               <div className="px-4 py-2 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300">
                 Account Type: <span className="text-blue-600 dark:text-blue-400">Trader</span>

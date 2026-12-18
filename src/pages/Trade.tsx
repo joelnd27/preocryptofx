@@ -749,12 +749,12 @@ export default function Trade() {
                       key={p}
                       type="button"
                       onClick={() => {
-                        const balance = user?.activeAccount === 'REAL' ? user?.realBalance : user?.demoBalance;
+                        const balance = Number((user?.activeAccount === 'REAL' ? user?.realBalance : user?.demoBalance) ?? 0);
                         if (p === 'MAX') {
-                          const maxAmount = Math.max(0, balance - MIN_BALANCE_AFTER_LOSS);
+                          const maxAmount = Math.max(0, Number((balance - MIN_BALANCE_AFTER_LOSS).toFixed(2)));
                           setAmount(maxAmount.toString());
                         } else {
-                          setAmount((balance * 0.5).toString());
+                          setAmount(Number((balance * 0.5).toFixed(2)).toString());
                         }
                       }}
                       className="py-1.5 bg-slate-100 dark:bg-slate-800 rounded text-[9px] font-bold text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 transition-all border border-slate-200 dark:border-slate-700"
